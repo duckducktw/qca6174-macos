@@ -3,21 +3,23 @@
 > **入口文檔：[`docs/handoff-current-status.md`](handoff-current-status.md)**（現況、規則、陷阱、下一步）。
 > 本檔 §6.x 是逐輪實驗紀錄，只在需要沿革時翻。
 
-## 0. 現況（2026-11-28 第六十八輪，`0d6819b`，部署 v297）
+## 0. 現況（2026-11-29 第七十輪，`0e84c13`，部署 v300）
 
 **可以用，但連線是驅動自己完成的，不是 airportd 完成的。** 開機自連、掃描清單、點選連線、
 斷電重連都正常；`connected-wpa2`、`en1` 有 IP、ping 4/4 平均 7–13 ms。
 缺的是 airportd 自己那條 4-way 關聯（`Ath10kAssocWho=kernel_task`），所以 System Settings 的
 `Transmit Rate` / `MCS Index` 還是 0。
 
-**本輪（§6.68）修掉「一次 teardown 就把 Wi-Fi 搞到必須重開機」的兩個真因**：
-drain 期間 firmware 不會補 HTT 完成事件（payload 要丟不能殺 runtime）、
-`runtimeASPM` readback 失敗讓每次 stop 都設 DMA quarantine（quarantine 會擋掉兩條重啟路徑）。
+**§6.68 修掉「一次 teardown 就把 Wi-Fi 搞到必須重開機」的兩個真因**（drain 期間不要殺 runtime、
+`runtimeASPM` readback 失敗不要設 DMA quarantine）；**§6.69 把 rematch 修到可用**：
+HTT RX pool 改 per-buffer fallback、介面 file-static 在 stop() 清掉、app restart 先 latch
+`_reprobeRequested`，teardown 復原預設開啟並限流。連續兩次 `ctlrestart restart` 都能回到
+`connected-wpa2` + DHCP + ping 通。
 
 | 項目 | 值 |
 |---|---|
-| 分支 / HEAD | `ventura-io80211` / `0d6819b`（已推 origin） |
-| 目前部署 | **v297**（`sha256 22d74a13…`；前一版 v296、v295、v293 可在 `/tmp/vk29*` 回滾） |
+| 分支 / HEAD | `ventura-io80211` / `0e84c13`（已推 origin） |
+| 目前部署 | **v300**（`sha256 0b3a0356…`；v298–v299、v296–v297 在 `/tmp/vk30*`、`/tmp/vk29*`） |
 | 無線電 | `Ath10kWMIRuntimeStatus="active-msi-worker"`、**TX 20 dBm**（`Ath10kTxPowerApplied="halfDbm=40 (20 dBm)"`） |
 | 鏈路 | `QCA-TEST` / WPA2-PSK / `HT20-1SS`（標籤低估，實測 ≥84 Mbps） |
 | VM 主機 | Acer `100.64.0.152`；guest：`ssh 100.64.0.152 "ssh -p 2223 user@127.0.0.1 'bash -s'" < script.sh` |
@@ -4236,3 +4238,72 @@ RUNTIME STOP context reason=data-tx-completion-timeout ... first-error=ap-peer-k
 `tools/ctlrestart.c`：guest 內 `cc -o /tmp/ctlrestart ctlrestart.c -framework IOKit -framework CoreFoundation`，
 `sudo /tmp/ctlrestart status|restart`。它走 `Ath10kPCIDevice` 的 AthControl user client（type `0xa7100057`、
 selector 0），是重現 terminate/rematch 的唯一入口（airportd 走不到這裡）。
+
+---
+
+## 6.69 第六十九～七十輪（v298–v300）：讓 rematch 活得下來、teardown 自動復原
+
+§6.68 留下的 `htt-rx-allocation` 與「en1 不回來」都解掉了，而且找到一個跟驅動無關的環境大雷。
+
+### 6.69.1 環境雷：Acer 根分割區 100% 滿 → VM `paused (io-error)`
+
+症狀是一小時內 ssh 全部 `banner exchange` timeout、build 報 `IO failure on output stream:
+Bad file descriptor`、kext rename 失敗 —— 全都不是驅動問題。查法：
+
+```bash
+printf "info status\nquit\n" | socat - UNIX-CONNECT:/tmp/ventura-vm.mon   # VM status: paused (io-error)
+df -h /                                                                  # 100% used
+```
+
+`/var/log/syslog` 8.0 GB、`syslog.1` 2.5 GB、journal 4.1 GB。清完（truncate + `journalctl
+--vacuum-size=300M`）得到 15 GB，`cont` 後 VM 才活。**以後 VM 行為詭異先看這兩個指令。**
+
+### 6.69.2 rematch 死在 `htt-rx-allocation`：一整塊 2 MiB 連續記憶體配不出來
+
+`_httRxPool` 是 `IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kIOMemoryPhysicallyContiguous …)`
+的 1023×2048 = 2 MiB、128 對齊、32-bit DMA 遮罩的單塊緩衝。rematch 後配不出來，屬性直接寫出原因：
+
+```
+Ath10kHTTRxPoolFailure = "contiguous-descriptor-allocation"
+```
+
+但 HTT RX ring 每個 entry 只是一個 32-bit 位址，指向各自的 2 KiB buffer，本來就不需要連續。
+所以改成 fallback：單塊配不出來就配 1023 個獨立 buffer（`_httRecycled[i]`，本來就是 recycle 用的
+陣列，讀取/回填路徑早就優先看它），並記 `Ath10kHTTRxPoolMode="split"`（正常開機是 `"single"`）。
+
+### 6.69.3 en1 不回來：介面指標活在 file-static
+
+`gVenturaPublishedInterface` 是 per-kext 的 file-static，terminate 之後仍指著死掉的介面。新實例的
+延遲發佈 retry 會把它當成自己的、retain 起來、寫進 controller ivar `this+0x200`，於是
+`installed == true`、retry 停止、**永遠不會發佈新的 BSD unit**（`ifconfig -l` 沒有 en1）。
+修法：`stop()` 內呼叫 `venturaForgetPublishedInterface()` 把 static 清乾淨（順便清 scan manager/slot）。
+
+### 6.69.4 兩次 terminate 互撞 → `suspended-quiesced`
+
+加上 stop 復原 hook 之後，`ctlrestart restart` 會變成「app 路徑 terminate」＋「hook 要求 rematch」
+兩發。第二次連續 restart 之後整台卡在：
+
+```
+Ath10kRecoveryPhase="suspended-quiesced"  Ath10kWMIRuntimeStatus="suspended-awaiting-wake"
+ConnectionState="disabled"                （Wi-Fi 關開也救不回）
+```
+
+原因是 `requestDeviceRestart()` 在 `endWMIRuntime()` **之後**才設 `_reprobeRequested`。改成先 latch，
+並且 hook 條件加上 `!_reprobeRequested`；之後連跑兩次 restart 都乾淨回來
+（`Ath10kCreateIfaceCalls` 2 → 3、每次 `connected-wpa2` + DHCP + ping 通）。
+
+### 6.69.5 復原預設開啟
+
+`endWMIRuntime()` 現在預設請求 sleep/wake rematch（boot-arg `ath10krtrestart=0` 可關），
+並限流：5 分鐘內最多 3 次，超過記 `Ath10kRuntimeRestart="rate-limited"`，避免 bring-up 一直失敗時
+變成 terminate/probe 無窮迴圈。`PE_parse_boot_argn()` 在參數不存在時會把 buffer 清 0，所以
+「預設開啟」不能靠預先初始化，要用「解析失敗＝開啟」寫。
+
+### 6.69.6 驗收（v300，`0b3a0356…`，HEAD `0e84c13`）
+
+| 情境 | 結果 |
+|---|---|
+| 開機 | `connected-wpa2`、`HTTRxPoolMode="single"`、192.168.77.84、ping 2/2 8–11 ms |
+| `ctlrestart restart` 第 1 次 | 新實例 re-probe、`CreateIfaceCalls=2`、`HTTRxPoolMode="split"`、en1 有 IP、`connected-wpa2`、ping 2/2 7–19 ms |
+| `ctlrestart restart` 第 2 次（60 秒後） | `CreateIfaceCalls=3`、同樣回到 `connected-wpa2` + IP、ping 2/2 7–10 ms |
+| 未實測 | 真正的 firmware 故障（非人為 restart）觸發 hook 那條；機制與上面相同，但沒有自然案例 |

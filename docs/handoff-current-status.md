@@ -10,8 +10,8 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 因此 System Settings 的 `Transmit Rate` / `MCS Index` 顯示 0，AWDL/AirDrop/漫遊/PMF 都沒有。
 
 - Repo：`~/Data/Dev/qca6174-native`（GitHub `duckducktw/qca6174-macos`），分支 `ventura-io80211`
-- HEAD：`0d6819b` — **已推上 origin**（local == `origin/ventura-io80211`）
-- 目前部署：**v297**，`Ath10kMac` sha256 `22d74a13eba31ef00116f6acfb449d56c18928d07703fb7dd92e086ca653ccba`
+- HEAD：`0e84c13` — **已推上 origin**（local == `origin/ventura-io80211`）
+- 目前部署：**v300**，`Ath10kMac` sha256 `0b3a0356045ed746aa92992d771519ff5c10bad9964392e521d3cc01704d9166`
 - 逐輪實驗紀錄：`docs/HANDOFF.md` §6.x（本檔只寫現況與規則）
 
 ---
@@ -74,6 +74,11 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
   `sudo dnsmasq --conf-file=/tmp/dnsmasq-qca.conf`（`interface=wlp9s0`、`dhcp-range=192.168.77.50-150`、
   `port=0`、router 192.168.77.1、DNS 1.1.1.1）。判準：`ss -lunp | grep :67` 有東西、guest
   `ipconfig getsummary en1` 的 State 變 `BOUND`。
+- **Acer 主機根分割區滿了會讓 VM 直接 `paused (io-error)`**（症狀：ssh 全部 `banner exchange`
+  timeout、build 出現 `IO failure on output stream`／rename 失敗）。查法：
+  `printf "info status\nquit\n" | socat - UNIX-CONNECT:/tmp/ventura-vm.mon`。
+  2026-11-29 就是 `/var/log/syslog` 8 GB + journal 4 GB 撐爆 114 GB 根分割區，
+  `truncate -s 0 /var/log/syslog` + `journalctl --vacuum-size=300M` 清出 14 GB。
 - **guest 的 ssh 會在某些 Wi-Fi 操作後打不通**（`banner exchange` timeout，但 serial 還在長、
   qemu 還活著）：先看 `/tmp/ventura-vm.serial` 是不是被 airportd 的 `newUserClient`／`SCAN_RESULT`
   洗版，再決定要不要直接重開 VM（`pkill qemu-system-x86_64` → `boot_vm.sh`）。不要一直重試 ssh。
@@ -103,15 +108,23 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 - 5 GHz / VHT80（需 hostapd 開 5 GHz AP；Acer 主機沒有 Wi-Fi，要外接 AP 或改用支援 5 GHz 的測試 AP）
 - 漫遊（`ROAM_PROFILE` 已接受請求）、PMF、AWDL/AirDrop
 
-### 4.4 runtime teardown 之後的自動重啟（v297 只做到「不再被 quarantine 擋」）
-- 現況：`runtimeASPM` 修好之後，app restart（`tools/ctlrestart.c restart`）真的會 terminate 並 rematch
-  —— 新實例有跑起來（`Ath10kRecoveryPhase=ready`），但**死在 `Ath10kWMIRuntimeStatus="htt-rx-allocation"`，
-  而且 `en1` 不再出現**。所以自動 rematch 目前用 boot-arg `ath10krtrestart=1` 關著，預設 teardown 仍
-  只留下介面（無線電死掉、要重開機）。
-- **要回答的問題**：rematch 後 `_httRxPool.allocate()` 為什麼失敗（舊實例的 DMA／IOVA 沒放乾淨？還是
-  新實例的 `_dmaMapper` 沒備妥）？以及 terminate 之後介面為什麼沒有重新發佈。
-- **驗收**：`ctlrestart restart` 後 60 秒內回到 `connected-wpa2` + en1 有 DHCP，且 `/tmp/psk` 不用重餵。
-- 已知副作用：`ctlrestart restart` 失敗後 guest 的 ssh 會掛掉（要重開 VM 才回來），一次測試算一個 cycle。
+### 4.4 runtime teardown 之後的自動重啟（v300 已打通）
+- 現況：teardown（firmware／disconnect 逾時等）→ `endWMIRuntime()` 直接請求 sleep/wake rematch
+  （預設開，`ath10krtrestart=0` 可關），5 分鐘內最多 3 次（`Ath10kRuntimeRestarts`、`rate-limited`）。
+- 已量測可用的完整鏈路（`sudo /tmp/ctlrestart restart`，連跑兩次都成功）：terminate → 新實例
+  re-probe（`Ath10kCreateIfaceCalls` 2→3）→ 重新發佈 en1 → `connected-wpa2` + 192.168.77.84
+  → `ping -S 192.168.77.84 1.1.1.1` 2/2 7–19 ms。
+- 三個要記住的雷（都已修）：
+  1. **HTT RX pool 是一整塊 2 MiB 連續實體記憶體**，rematch 後配不出來
+     （`Ath10kHTTRxPoolFailure="contiguous-descriptor-allocation"`）→ 直接死在 `htt-rx-allocation`。
+     現在退回 per-buffer（`Ath10kHTTRxPoolMode="split"`）；ring 本來就是一個 buffer 一個 32-bit 位址。
+  2. **介面指標存在 file-static**，會跨 terminate 活著 → 新實例收養死掉的介面、把 controller ivar
+     標成 installed、再也不發佈 BSD unit（en1 消失）。`stop()` 現在會清掉
+     （`venturaForgetPublishedInterface`）。
+  3. **app restart 太晚才設 `_reprobeRequested`**，加上新的 stop 復原 hook 會造成兩次 terminate
+     互撞 → 卡在 `suspended-quiesced`（實測）。現在先 latch 意圖，hook 看到已請求就跳過。
+- 還沒做：真正的 firmware 故障（不是人為 restart）走 hook 那條還沒有實測案例；機制與上面量到的
+  是同一條，但沒被自然觸發過。
 
 ---
 
