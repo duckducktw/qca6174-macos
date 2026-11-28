@@ -516,6 +516,20 @@ IO80211Interface *Ath10kPCIDevice::venturaPublishedInterface()
     return gVenturaPublishedInterface;
 }
 
+// A rematched instance must not inherit the previous one's published interface.
+// The file-statics are per-kext, not per-instance: after terminate the pointer
+// still names the dead object, so the new instance's delayed publish retry takes
+// it, retains it, writes it into its controller ivar 0x200 and stops retrying —
+// the interface then never gets a BSD unit (measured: ctlrestart -> new instance
+// alive, `ifconfig -l` without en1).
+void Ath10kPCIDevice::venturaForgetPublishedInterface()
+{
+    if (gVenturaPublishedInterface == _venturaInterface)
+        gVenturaPublishedInterface = nullptr;
+    gVenturaScanManager = nullptr;
+    gVenturaScanSlot = nullptr;
+}
+
 bool Ath10kPCIDevice::publishVenturaVifBsdUnit(IO80211VirtualInterface *vif, IOService *provider)
 {
     if (vif == nullptr)

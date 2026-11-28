@@ -19,6 +19,12 @@ OSDefineMetaClassAndStructors(Ath10kPCIDevice, IO80211Controller)
 OSDefineMetaClassAndStructors(Ath10kPCIDevice, IOEthernetController)
 #endif
 
+// Runtime-stop recovery bookkeeping. Per-kext on purpose: it has to bound a
+// rematch loop across instances, because a bring-up that keeps stopping would
+// otherwise terminate and re-probe forever under airportd.
+static UInt64 gRuntimeRecoveryWindowMs = 0;
+static UInt32 gRuntimeRecoveryAttempts = 0;
+
 #if defined(ATH10K_VENTURA)
 // Apple's own station-virtual-interface plumbing, called by mangled name: the
 // BSD unit (enN) belongs to the IO80211VirtualInterface/IO80211InfraInterface
@@ -782,6 +788,12 @@ void Ath10kPCIDevice::stop(IOService *provider)
     releaseWMIRuntime();
     Ath10k::wipeConnectionSecrets(_connection);
     releaseRXReserve();
+#ifdef ATH10K_VENTURA
+    // Hand the file-static publication back before this instance dies, so a
+    // rematched instance creates and publishes its own interface instead of
+    // adopting this terminated one (see venturaForgetPublishedInterface).
+    venturaForgetPublishedInterface();
+#endif
 
     if (_runtimeActive || _runtimeInterruptsEnabled) {
         const bool irqStopOk = stopRuntimeCEIRQ();
@@ -1668,21 +1680,36 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
           reason,_wmiLive.polls,_wmiLive.rxCount,irqOK?"yes":"no",resetOK?"yes":"no");
     publishDiagnosticProperties();
     // Recovery after a runtime stop: the sleep/wake rematch is the only supported
-    // restart, and it is still incomplete after a full rematch — the new instance
-    // dies at "htt-rx-allocation" and en1 never reappears (reproduced with
-    // tools/ctlrestart.c). Until that is fixed, keep the rematch opt-in
-    // (ath10krtrestart=1) so a teardown leaves the published interface in place
-    // (radio dead but recoverable by reboot) instead of deleting en1 under airportd.
+    // restart, and it is now verified end-to-end — ctlrestart restart terminates,
+    // the new instance re-probes, publishes its own interface (Ath10kCreateIfaceCalls
+    // increments) and comes back as connected-wpa2 with a working data path. Default
+    // on: a teardown used to brick the radio until reboot. Boot with
+    // ath10krtrestart=0 to keep an old-style stop (interface stays, radio dead).
     UInt32 runtimeRestartArg = 0;
+    // Default on: only an explicit ath10krtrestart=0 opts out. PE_parse_boot_argn
+    // zeroes the buffer when the argument is absent, so the default cannot be the
+    // pre-initialised value.
     const bool restartOnStop =
-        PE_parse_boot_argn("ath10krtrestart", &runtimeRestartArg, sizeof(runtimeRestartArg)) && runtimeRestartArg;
-    if (restartOnStop && !_dmaQuarantine && powerRestartAllowed() && _power.deviceOn &&
-        !_power.rootSleeping && !_deferredProbeStopping) {
+        !PE_parse_boot_argn("ath10krtrestart", &runtimeRestartArg, sizeof(runtimeRestartArg)) ||
+        runtimeRestartArg != 0;
+    // Bound the rematch loop: at most three attempts per five minutes. A bring-up
+    // that keeps stopping must not turn into an endless terminate/probe cycle.
+    const UInt64 recoveryNowMs = Ath10k::uptimeNS() / 1000000u;
+    if (!gRuntimeRecoveryWindowMs || recoveryNowMs - gRuntimeRecoveryWindowMs > 300000ull) {
+        gRuntimeRecoveryWindowMs = recoveryNowMs;
+        gRuntimeRecoveryAttempts = 0;
+    }
+    const bool recoveryBudget = gRuntimeRecoveryAttempts < 3;
+    if (restartOnStop && recoveryBudget && !_dmaQuarantine && !_reprobeRequested && powerRestartAllowed() &&
+        _power.deviceOn && !_power.rootSleeping && !_deferredProbeStopping) {
+        ++gRuntimeRecoveryAttempts;
         _power.needsRestart = true;
         setProperty("Ath10kRuntimeRestart", "requested");
+        setProperty("Ath10kRuntimeRestarts", static_cast<UInt64>(gRuntimeRecoveryAttempts), 32);
         queueWakeRecovery();
     } else {
-        setProperty("Ath10kRuntimeRestart", _dmaQuarantine ? "quarantined" : "disabled-by-policy");
+        setProperty("Ath10kRuntimeRestart",
+                    _dmaQuarantine ? "quarantined" : (!recoveryBudget ? "rate-limited" : "disabled-by-policy"));
     }
 #ifdef ATH10K_NATIVE
     // DMA/IRQ are quiesced above. Report failure through WCL even though the
@@ -2698,25 +2725,50 @@ const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
     if(!s.submitted){
         if(s.stage==4){
             // One diagnostic pool, never recycled or rewritten while DMA is live.
+            // One physically contiguous 2 MiB buffer with a 32-bit DMA mask can fail
+            // outright on a fragmented guest; that is exactly where a PCI rematch
+            // used to kill the new instance (htt-rx-allocation, no interface). The
+            // HTT RX ring only carries one 32-bit address per 2 KiB buffer, so
+            // per-buffer allocations are equally valid — fall back to those.
             const UInt64 poolBytes=UInt64(Ath10k::kHTTRxPosted)*Ath10k::kHTTRxBufferBytes;
             if(!_httRxIndex.allocate(8,8,_dmaMapper) ||
-               !_httRxRing.allocate(Ath10k::kHTTRingEntries*4,8,_dmaMapper) ||
-               !_httRxPool.allocate(poolBytes,128,_dmaMapper,Ath10kDMABuffer::Role::Payload))return "htt-rx-allocation";
-            if(!Ath10k::dmaSpan32(_httRxPool.dmaAddress(),poolBytes) ||
-               !Ath10k::dmaSpan32(_httRxRing.dmaAddress(),_httRxRing.length()) ||
-               !Ath10k::dmaSpan32(_httRxIndex.dmaAddress(),_httRxIndex.length()))return "htt-rx-address";
+               !_httRxRing.allocate(Ath10k::kHTTRingEntries*4,8,_dmaMapper))return "htt-rx-allocation";
+            bool split=false;
+            if(!_httRxPool.allocate(poolBytes,128,_dmaMapper,Ath10kDMABuffer::Role::Payload)){
+                setProperty("Ath10kHTTRxPoolFailure",_httRxPool.allocationFailure());
+                split=true;
+                for(UInt32 i=0;i<Ath10k::kHTTRxPosted;++i){
+                    if(_httRecycled[i].allocate(Ath10k::kHTTRxBufferBytes,128,_dmaMapper,Ath10kDMABuffer::Role::Payload))
+                        continue;
+                    setProperty("Ath10kHTTRxPoolFailure",_httRecycled[i].allocationFailure());
+                    for(UInt32 j=0;j<i;++j)_httRecycled[j].release();
+                    _httRxRing.release();_httRxIndex.release();
+                    return "htt-rx-allocation";
+                }
+            }
+            setProperty("Ath10kHTTRxPoolMode",split?"split":"single");
+            auto rxAddress=[&](UInt32 index)->UInt64{
+                return split?_httRecycled[index].dmaAddress():
+                    _httRxPool.dmaAddress()+UInt64(index)*Ath10k::kHTTRxBufferBytes;
+            };
+            bool spans=Ath10k::dmaSpan32(_httRxRing.dmaAddress(),_httRxRing.length()) &&
+                Ath10k::dmaSpan32(_httRxIndex.dmaAddress(),_httRxIndex.length());
+            if(!split)spans=spans && Ath10k::dmaSpan32(_httRxPool.dmaAddress(),poolBytes);
+            else for(UInt32 i=0;spans && i<Ath10k::kHTTRxPosted;++i)
+                spans=Ath10k::dmaSpan32(rxAddress(i),Ath10k::kHTTRxBufferBytes);
+            if(!spans)return "htt-rx-address";
             auto *ring=static_cast<UInt8 *>(_httRxRing.virtualAddress());
-            auto *pool=static_cast<UInt8 *>(_httRxPool.virtualAddress());
             bzero(ring,static_cast<size_t>(_httRxRing.length()));
-            bzero(pool,static_cast<size_t>(poolBytes));
+            if(!split)bzero(static_cast<UInt8 *>(_httRxPool.virtualAddress()),static_cast<size_t>(poolBytes));
             for(UInt32 i=0;i<Ath10k::kHTTRxPosted;++i){
                 s.bufferIds[i]=static_cast<UInt16>(i);
-                s.addresses[i]=static_cast<UInt32>(_httRxPool.dmaAddress()+UInt64(i)*Ath10k::kHTTRxBufferBytes);
+                s.addresses[i]=static_cast<UInt32>(rxAddress(i));
             }
             for(UInt32 i=0;i<Ath10k::kHTTRxPosted;++i)
-                Ath10k::htcWriteLE32(ring+4*i,static_cast<UInt32>(_httRxPool.dmaAddress()+UInt64(i)*Ath10k::kHTTRxBufferBytes));
+                Ath10k::htcWriteLE32(ring+4*i,static_cast<UInt32>(rxAddress(i)));
             Ath10k::htcWriteLE32(static_cast<UInt8 *>(_httRxIndex.virtualAddress()),Ath10k::kHTTRxPosted);
-            if(!_httRxPool.syncForDevice() || !_httRxRing.syncForDevice() || !_httRxIndex.syncForDevice())return "htt-rx-sync";
+            if(!_httRxRing.syncForDevice() || !_httRxIndex.syncForDevice() ||
+               (!split && !_httRxPool.syncForDevice()))return "htt-rx-sync";
         }
         Ath10k::CESnapshot snap{};
         const UInt32 entries=Ath10k::kCEHostConfig[ce].srcEntries;
@@ -2952,15 +3004,19 @@ const char *Ath10kPCIDevice::serviceHTTRxOne(bool &poolSynced)
 const char *Ath10kPCIDevice::sampleHTTRxPool()
 {
     if(!_rxSetup.ringOwned)return nullptr;
-    if(!_httRxPool.allocated() || !_httRxPool.syncFromDevice())return "htt-pool-read-sync";
-    const auto *pool=static_cast<const UInt8 *>(_httRxPool.virtualAddress());
+    // Split mode has no single pool: every buffer is its own DMABuffer.
+    const bool split=!_httRxPool.allocated();
+    if(split && !_httRecycled[0].allocated())return "htt-pool-read-sync";
+    if(!split && !_httRxPool.syncFromDevice())return "htt-pool-read-sync";
+    const auto *pool=split?nullptr:static_cast<const UInt8 *>(_httRxPool.virtualAddress());
     UInt32 done=0;
     for(UInt32 i=0;i<Ath10k::kHTTRxPosted;++i){
-        const UInt8 *data=pool+UInt64(i)*Ath10k::kHTTRxBufferBytes;
+        const UInt8 *data=pool?pool+UInt64(i)*Ath10k::kHTTRxBufferBytes:nullptr;
         if(_httRecycled[i].allocated()){
             if(!_httRecycled[i].syncFromDevice())return "htt-pool-buffer-sync";
             data=static_cast<const UInt8 *>(_httRecycled[i].virtualAddress());
         }
+        if(!data)continue;
         if(Ath10k::wmiReadLE32(data+4)&0x80000000u)++done;
     }
     _rxSetup.rxDone=done;

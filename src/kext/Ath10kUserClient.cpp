@@ -59,9 +59,12 @@ IOReturn Ath10kPCIDevice::newUserClient(task_t task,void *security,UInt32 type,O
 }
 bool Ath10kPCIDevice::requestDeviceRestart(){
  if(_systemSuspended || _reprobeRequested || !_pci || (powerIOBlocked() && !powerRestartAllowed()))return false;
- if(_wmiLive.active)endWMIRuntime("app-restart-requested");
- if(_dmaQuarantine)return false;
+ // Latch the intent BEFORE the runtime stop: the stop path now requests a
+ // recovery rematch of its own, and two competing terminates race the power
+ // manager into "suspended-quiesced" with a dead interface (measured).
  _reprobeRequested=true;
+ if(_wmiLive.active)endWMIRuntime("app-restart-requested");
+ if(_dmaQuarantine){_reprobeRequested=false;return false;}
  _pci->setProperty("Ath10kRecoveryPhase","restart-requested");
  _pci->setProperty("Ath10kRecoveryDetail","App requested guarded driver termination and PCI rematch");
  // Only prepare under the hardware gate. IOService termination runs after

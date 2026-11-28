@@ -115,6 +115,10 @@ private:
     // The interface object createInterface() published, read back through a
     // file-static because the member does not survive every path.
     static IO80211Interface *venturaPublishedInterface();
+    // Drop this instance's file-static publication on terminate. Without it a
+    // rematched instance adopts (and retains) the terminated interface, marks its
+    // controller ivar "installed" and never publishes a fresh BSD unit.
+    void venturaForgetPublishedInterface();
     // The ifnet we own: allocated here with IFT_IEEE80211, attached by us, then
     // handed to the vif. Kept for the driver's life (ifnet_allocate's reference).
     ifnet_t createVenturaVifIfnet(IOService *provider);
