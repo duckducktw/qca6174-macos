@@ -33,5 +33,12 @@ int main(int argc, char **argv)
     memset(buf, 0, sizeof buf);
     rc = G(ref, type, 0, buf, sizeof buf);
     printf("GET type=%d rc=%d data=%02x %02x %02x %02x\n", type, rc, buf[0], buf[1], buf[2], buf[3]);
+    // Word dump: rate (type 8) is version(num_radios)(rate[0]..), MCS (57) is
+    // version(index), so printing the first four u32 words shows the answer the
+    // client actually receives - not what the driver put in its own buffer.
+    if (rc == 0 && argc > 2) {
+        const unsigned int *w = (const unsigned int *)buf;
+        printf("WORDS %u %u %u %u %u %u\n", w[0], w[1], w[2], w[3], w[4], w[5]);
+    }
     return 0;
 }

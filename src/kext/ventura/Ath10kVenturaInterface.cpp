@@ -427,12 +427,70 @@ SInt32 Ath10kVenturaInterface::performCommand(IONetworkController *controller, u
     const SInt32 status = _owner->venturaRecordRequest(isSet ? 1 : 0, req.req_type, buf);
     ath10kVenturaProbeEntry(0, probe, static_cast<UInt32>(req.req_type),
                             static_cast<UInt32>(req.req_len), status);
-    if (probe != nullptr)
+    if (probe != nullptr) {
         probe->setProperty("Ath10kIoctlStatus",
                            static_cast<UInt64>(static_cast<UInt32>(status)), 32);
+        if (isGet) {
+            // Which length does each UI-relevant getter declare? A getter with
+            // req_len == 0 used to copy nothing out, which is how a correct answer
+            // still surfaced as 0 in System Settings. Keep a per-type record so the
+            // defaults below stay data rather than guesses.
+            static char lenSeen[320] = "";
+            char item[32];
+            snprintf(item, sizeof(item), "%u=%u ", static_cast<unsigned>(req.req_type),
+                     static_cast<unsigned>(req.req_len));
+            bool already = false;
+            for (const char *scan = lenSeen; *scan; ) {
+                if (strncmp(scan, item, strlen(item)) == 0) { already = true; break; }
+                const char *space = strchr(scan, ' ');
+                if (space == nullptr) break;
+                scan = space + 1;
+            }
+            if (!already) {
+                if (strlen(lenSeen) + strlen(item) + 1 < sizeof(lenSeen))
+                    strlcat(lenSeen, item, sizeof(lenSeen));
+                probe->setProperty("Ath10kGetLenSeen", lenSeen);
+            }
+            if (req.req_type == APPLE80211_IOC_RATE || req.req_type == APPLE80211_IOC_MCS) {
+                const UInt8 *b = static_cast<const UInt8 *>(buf);
+                char dbg[120];
+                snprintf(dbg, sizeof(dbg), "len=%u hex=%02x %02x %02x %02x %02x %02x %02x %02x",
+                         static_cast<unsigned>(req.req_len), b[0], b[1], b[2], b[3],
+                         b[4], b[5], b[6], b[7]);
+                char key[40];
+                snprintf(key, sizeof(key), "Ath10kReply%u", static_cast<unsigned>(req.req_type));
+                probe->setProperty(key, dbg);
+            }
+        }
+    }
 
-    if (isGet && status == kIOReturnSuccess && len != 0 && req.req_data != nullptr)
-        copyout(buf, reinterpret_cast<user_addr_t>(req.req_data), len);
+    // A getter that declares no length still expects the driver to write the ABI
+    // struct it asked for. Copy out the known sizes; everything else keeps the old
+    // behaviour (nothing copied), so no client buffer can be overrun.
+    UInt32 outLen = req.req_len;
+    if (isGet && outLen == 0) {
+        switch (req.req_type) {
+        case APPLE80211_IOC_RATE: outLen = sizeof(apple80211_rate_data); break;
+        case APPLE80211_IOC_MCS:
+        case APPLE80211_IOC_MCS_VHT: outLen = sizeof(apple80211_mcs_data); break;
+        case APPLE80211_IOC_RSSI: outLen = sizeof(apple80211_rssi_data); break;
+        case APPLE80211_IOC_CHANNEL: outLen = sizeof(apple80211_channel_data); break;
+        case APPLE80211_IOC_PHY_MODE: outLen = sizeof(apple80211_phymode_data); break;
+        case APPLE80211_IOC_STATE: outLen = sizeof(apple80211_state_data); break;
+        case APPLE80211_IOC_CURRENT_NETWORK:
+            outLen = static_cast<UInt32>(8 + sizeof(apple80211_scan_result));
+            break;
+        default: break;
+        }
+        if (outLen > allocLen) outLen = allocLen;
+    }
+
+    if (isGet && status == kIOReturnSuccess && outLen != 0 && req.req_data != nullptr) {
+        copyout(buf, reinterpret_cast<user_addr_t>(req.req_data), outLen);
+        if (probe != nullptr)
+            probe->setProperty("Ath10kGetOutLen",
+                               static_cast<UInt64>(outLen), 32);
+    }
 
     IOFree(buf, allocLen);
     return (status == kIOReturnSuccess) ? 0 : EIO;

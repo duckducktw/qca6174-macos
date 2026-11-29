@@ -2424,6 +2424,20 @@ SInt32 Ath10kPCIDevice::venturaDispatchRequest(unsigned int requestType, int req
                                                               : noise + 30;
         result->asr_rssi = static_cast<SInt16>(dbm);
         result->asr_snr = static_cast<SInt16>(dbm - noise);
+        // asr_rates are the *supported* rates of this BSS in 500 kbps units and
+        // they are what System Settings shows as "Transmit Rate" for the current
+        // network (the RATE ioctl answers a different client). Leaving the list
+        // empty is why a connected link still displayed 0.
+        UInt32 currentRate = 0;
+        if (_connection.vhtEnabled)
+            currentRate = _connection.width >= 80 ? 867 : (_connection.width >= 40 ? 400 : 144);
+        else if (_connection.htEnabled)
+            currentRate = _connection.width >= 40 ? 300 : 130;
+        else
+            currentRate = 108;
+        if (_connection.shortGI && currentRate < 700) currentRate = currentRate * 111 / 100;
+        result->asr_nrates = 1;
+        result->asr_rates[0] = currentRate;
         result->asr_beacon_int = static_cast<SInt16>(_connection.ap.beaconInterval);
         result->asr_cap = static_cast<SInt16>(_connection.ap.capabilities);
         memcpy(result->asr_bssid, _connection.bssid, sizeof(result->asr_bssid));
@@ -2432,11 +2446,37 @@ SInt32 Ath10kPCIDevice::venturaDispatchRequest(unsigned int requestType, int req
                                      : _connection.ssidLength;
         result->asr_ssid_len = static_cast<UInt8>(ssidBytes);
         memcpy(result->asr_ssid, _connection.ssid, ssidBytes);
-        const UInt32 ieLen = _connection.ap.rsnPresent ? _connection.ap.rsnLength : 0;
-        if (ieLen != 0 && capacity >= 8 + ATH10K_SCAN_IE_OFFSET + ieLen) {
-            memcpy(out + 8 + ATH10K_SCAN_IE_OFFSET, _connection.ap.rsn, ieLen);
-            result->asr_ie_len = static_cast<SInt16>(ieLen);
+        // The current-network reply carries the BSS's IEs, and the client derives
+        // "MCS Index" from the HT Capability element it finds there. Only the RSN
+        // element used to be copied, so a connected 802.11n link still reported no
+        // HT information at all.
+        UInt32 ieLen = 0;
+        UInt8 *ieOut = out + 8 + ATH10K_SCAN_IE_OFFSET;
+        const UInt32 ieCapacity = capacity > 8 + ATH10K_SCAN_IE_OFFSET
+                                      ? capacity - (8 + ATH10K_SCAN_IE_OFFSET) : 0;
+        if (_connection.ap.htPresent && ieCapacity >= 28) {
+            ieOut[ieLen++] = 45;            // HT Capabilities
+            ieOut[ieLen++] = 26;
+            memcpy(ieOut + ieLen, _connection.ap.ht, 26);
+            ieLen += 26;
         }
+        if (_connection.ap.htOperation && ieCapacity >= ieLen + 24) {
+            ieOut[ieLen++] = 61;            // HT Operation
+            ieOut[ieLen++] = 22;
+            memcpy(ieOut + ieLen, _connection.ap.htOp, 22);
+            ieLen += 22;
+        }
+        const UInt32 rsnLen = _connection.ap.rsnPresent ? _connection.ap.rsnLength : 0;
+        if (rsnLen != 0 && ieCapacity >= ieLen + 2 + rsnLen) {
+            ieOut[ieLen++] = 48;            // RSN
+            ieOut[ieLen++] = static_cast<UInt8>(rsnLen);
+            memcpy(ieOut + ieLen, _connection.ap.rsn, rsnLen);
+            ieLen += rsnLen;
+        }
+        result->asr_ie_len = static_cast<SInt16>(ieLen);
+        if (IOService *probe = getProvider())
+            probe->setProperty("Ath10kCurrentNetIeLen",
+                               static_cast<UInt64>(ieLen), 32);
         return kIOReturnSuccess;
     }
     case APPLE80211_IOC_RSN_IE: {
@@ -2759,6 +2799,37 @@ SInt32 Ath10kPCIDevice::venturaDispatchRequest(unsigned int requestType, int req
         return kIOReturnSuccess;
     }
     case APPLE80211_IOC_PHY_MODE:
+        // These are real getters now: System Settings reads MCS Index from
+        // apple80211_mcs_data and Transmit Rate from apple80211_rate_data, and both
+        // used to be answered with a zeroed buffer (client showed 0 / 0 while the
+        // link ran at HT20-1SS). Fill what the radio actually negotiated.
+        if (!isSet) {
+            apple80211_phymode_data *mode = static_cast<apple80211_phymode_data *>(data);
+            if (mode != nullptr) {
+                mode->version = APPLE80211_VERSION;
+                mode->phy_mode = APPLE80211_MODE_11A | APPLE80211_MODE_11B | APPLE80211_MODE_11G |
+                                 APPLE80211_MODE_11N;
+                mode->active_phy_mode = _connection.vhtEnabled ? APPLE80211_MODE_11AC
+                                       : (_connection.htEnabled ? APPLE80211_MODE_11N
+                                                                : APPLE80211_MODE_11G);
+            }
+        }
+        return kIOReturnSuccess;
+    case APPLE80211_IOC_MCS:
+    case APPLE80211_IOC_MCS_VHT: {
+        if (isSet)
+            return kIOReturnUnsupported;
+        apple80211_mcs_data *mcs = static_cast<apple80211_mcs_data *>(data);
+        if (mcs != nullptr) {
+            mcs->version = APPLE80211_VERSION;
+            // HT20/1SS at 65 Mbps (800 ns GI) is MCS 7; report the same index the
+            // label in Ath10kConnectionPHY describes instead of a zeroed buffer.
+            mcs->index = Ath10k::connectionAssociated(_connection)
+                             ? static_cast<UInt32>(_connection.htEnabled ? 7 : 0)
+                             : 0;
+        }
+        return kIOReturnSuccess;
+    }
     case APPLE80211_IOC_POWERSAVE:
     case APPLE80211_IOC_PROTMODE:
     case APPLE80211_IOC_TXPOWER:
@@ -2766,8 +2837,6 @@ SInt32 Ath10kPCIDevice::venturaDispatchRequest(unsigned int requestType, int req
     case APPLE80211_IOC_LOCALE:
     case APPLE80211_IOC_TX_NSS:
     case APPLE80211_IOC_NSS:
-    case APPLE80211_IOC_MCS:
-    case APPLE80211_IOC_MCS_VHT:
     case APPLE80211_IOC_TX_ANTENNA:
     case APPLE80211_IOC_ANTENNA_DIVERSITY:
         return kIOReturnSuccess;
