@@ -10,8 +10,8 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 因此 System Settings 的 `Transmit Rate` / `MCS Index` 顯示 0，AWDL/AirDrop/漫遊/PMF 都沒有。
 
 - Repo：`~/Data/Dev/qca6174-native`（GitHub `duckducktw/qca6174-macos`），分支 `ventura-io80211`
-- HEAD：`0e84c13` — **已推上 origin**（local == `origin/ventura-io80211`）
-- 目前部署：**v300**，`Ath10kMac` sha256 `0b3a0356045ed746aa92992d771519ff5c10bad9964392e521d3cc01704d9166`
+- HEAD：`d2d4d6b` — **已推上 origin**（local == `origin/ventura-io80211`）
+- 目前部署：**v304**，`Ath10kMac` sha256 `346956cbc12c212430c997bc393f8dbb8ca45f660429c161a009c72d88434f1d`
 - 逐輪實驗紀錄：`docs/HANDOFF.md` §6.x（本檔只寫現況與規則）
 
 ---
@@ -22,11 +22,11 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 |---|---|---|
 | 連線狀態 | `Ath10kConnectionState="connected-wpa2"`，SSID `QCA-TEST` | `ioreg -l -w0 -c Ath10kPCIDevice` |
 | IP / 連通 | ping 1.1.1.1 4/4，avg 7.0 ms，0 % loss | guest 內 `ping` |
-| 吞吐 | **84–88 Mbps**（10.53–10.96 MB/s） | guest 內 `curl` 抓 Cloudflare 20–25 MB，多次取高值；同一條線也會掉到 45–51 Mbps，波動大 |
+| 吞吐 | **46.7–47.2 Mbps**（5.84–5.90 MB/s，3 次一致） | 從 AP 本機 HTTP server 經 `curl --interface en1` 抓 64 MiB；舊的 84–88 Mbps 是走 en0（VM NAT）量的，作廢 |
 | 發射功率 | **20 dBm**（`Ath10kTxPowerApplied="halfDbm=40 (20 dBm)"`） | v293 起真的送進韌體 |
 | WMI runtime | `Ath10kWMIRuntimeStatus="active-msi-worker"` | 同上 |
-| 協商标籤 | `Ath10kConnectionPHY="HT20-1SS"` | **低估**：88 Mbps 已超 72 Mbps 上限，標籤與 `APPLE80211_IOC_RATE` 都不準 |
-| UI 速率 | `Transmit Rate: 0`、`MCS Index: 0` | `system_profiler SPAirPortDataType`；原因見 §4.1 |
+| 協商标籤 | `Ath10kConnectionPHY="HT20-1SS"`、`APPLE80211_IOC_RATE` 回 65 Mbps | 與實測 47 Mbps 相符（AP 是 2.4G HT20），**不是低估** |
+| UI 速率 | `Transmit Rate: 0`、`MCS Index: 0`；`PHY Mode: 802.11n` | `system_profiler SPAirPortDataType`；原因見 §4.1（driver 端已回正確值，airportd 取不到） |
 
 舊的「效能約 1/12（72 Mbps vs VHT80 867 Mbps）」估計**已作廢**：72 Mbps 是我們自己的標籤，不是真實鏈路。
 
@@ -92,17 +92,28 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 
 ## 4. 還沒解決的（下一個 session 的主線）
 
-### 4.1 airportd 自己那條 4-way 關聯（最大的洞）
-- 現況：join 由 watchdog 完成，`Ath10kAssocWho=kernel_task`；airportd 從未自己完成關聯。
-- 已查：ad-hoc entitlement 路封死；`Apple80211Associate2` 的 gate 在 `ref+0x51` bit `0x40`；
-  airportd 的 user client 綁在 Apple `start()` 早期建的介面上，不是我們 role 6 station vif。
-- **要回答的問題**：能不能把 airportd 的 user client 導到我們的 vif 上（kernel 側改綁定）？
-- **驗收**：`Ath10kAssocWho` 不再是 `kernel_task`，且 `Transmit Rate` / `MCS Index` 非 0。
+### 4.1 airportd 自己那條 4-way 關聯（本輪已量到牆在哪，不是猜的）
+- 現況：join 由 watchdog 完成，`Ath10kAssocWho=kernel_task`（那是「在 work loop 上記錄」造成，
+  不代表 airportd 沒敲門）；UI 的 `Transmit Rate` / `MCS Index` 仍是 0。
+- **本輪量到**：`system_profiler SPAirPortDataType` 期間 airportd（pid 171）只問 `g9`(BSSID)、
+  `g1`(SSID)、`g11`(SCAN_RESULT)，卻在 log 留
+  `Apple80211GetVirtualIfListCopy: exit -3903/0xfffff0c1, ifCount[0]`
+  —— airportd 自己那份虛擬介面清單是空的，所以 rate/MCS 這類「per-vif」getter 根本不會送到驅動。
+- driver 端這幾條已經是好答案（見 §6.70）：`Ath10kReply8="len=0 hex=01 00 00 00 04 …"`（130＝65 Mbps）、
+  `Ath10kReply57=… 07 …`（MCS 7）、PHY Mode 也已經讓 UI 顯示 `802.11n`。
+- **還缺的**：讓 airportd 的清單裡有我們的 vif（`Apple80211GetVirtualIfListCopy`）。這條就是
+  `useAppleRSNSupplicant=false` 的同一個牆（舊 in-kernel RSN supplicant class 在 13.7 綁不到，
+  HANDOFF §6.27），之前硬走 `prepareBSDInterface` 會 panic。
+- **驗收（現況）**：`ifCount[0]` → 改成 ≥1 且 `Transmit Rate` / `MCS Index` 非 0。在此之前不要
+  再重挖「driver 回錯值」，driver 已經回對了。
 
-### 4.2 PHY / 速率回報低估
-- 現況：標籤 `HT20-1SS`、`Ath10kRateIoc=65`，但實測 84–88 Mbps 已超過 72 Mbps 上限。
-- **要回答的問題**：真實協商是 40 MHz 還是 2SS？哪個閘門（`apHT&2` / `a.htOp[1]&4` / `channelDefinitionAllowed`）擋住？
-- **驗收**：`Ath10kConnectionPHY` 與 `APPLE80211_IOC_RATE` 的值和實測吞吐一致（誤差 <20 %）。
+### 4.2 PHY / 速率回報（已結案：不是低估，是本來的量法錯了）
+- **實測**：AP 本機開 HTTP server，guest `curl --interface en1` 抓 64 MiB，三次
+  5,841,705 / 5,899,996 / 5,902,594 B/s → **46.7–47.2 Mbps**，與 `HT20-1SS` 的 72 Mbps 上限相符。
+- 舊的 84–88 Mbps 是 `curl` 沒綁 en1、走 en0（VM NAT）量到的，**作廢**；`Ath10kConnectionPHY`
+  與 `APPLE80211_IOC_RATE`（65 Mbps）沒有低估。
+- 教訓：**驗 Wi-Fi 吞吐一定要從 AP 自己或 LAN 內取，且 `--interface en1`**；對外網站會有
+  Cloudflare 403／走錯路由兩種假訊號。
 
 ### 4.3 進階功能（依價值排序）
 - 5 GHz / VHT80（需 hostapd 開 5 GHz AP；Acer 主機沒有 Wi-Fi，要外接 AP 或改用支援 5 GHz 的測試 AP）

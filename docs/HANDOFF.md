@@ -4307,3 +4307,59 @@ ConnectionState="disabled"                （Wi-Fi 關開也救不回）
 | `ctlrestart restart` 第 1 次 | 新實例 re-probe、`CreateIfaceCalls=2`、`HTTRxPoolMode="split"`、en1 有 IP、`connected-wpa2`、ping 2/2 7–19 ms |
 | `ctlrestart restart` 第 2 次（60 秒後） | `CreateIfaceCalls=3`、同樣回到 `connected-wpa2` + IP、ping 2/2 7–10 ms |
 | 未實測 | 真正的 firmware 故障（非人為 restart）觸發 hook 那條；機制與上面相同，但沒有自然案例 |
+
+---
+
+## 6.70 第七十一輪（v301–v304）：把「速率顯示」追到真正的牆
+
+### 6.70.1 先修正量測：舊的 84–88 Mbps 是走 en0 量的
+
+AP 那台（本機）開 `python3 -m http.server 8000 --bind 192.168.77.1 --directory /tmp` 服務 64 MiB，
+guest 內 `curl --interface en1 http://192.168.77.1:8000/wifitest.bin` 三次：
+
+```
+5,841,705 B/s / 5,899,996 B/s / 5,902,594 B/s   → 46.7–47.2 Mbps
+```
+
+與 `HT20-1SS`（72 Mbps 上限）相符 ⇒ **§4.2 的「標籤低估」前提是錯的**；舊數字是 curl 沒綁 en1、
+預設路由走 en0（VM NAT）。以後量吞吐：來源要在 AP 本機或 LAN 內，且一定 `--interface en1`；
+對外網站會同時踩到「走錯路由」與 Cloudflare 403 兩種假訊號。
+
+### 6.70.2 driver 端：getter 的答案沒問題，但有兩個洞
+
+1. **`req_len=0`**：`Ath10kGetLenSeen="12=13 19=24 4=16 16=52 96=0 1=32 15=0 2=16 14=12 259=0 17=52 8=0 57=0 27=4824"`
+   —— UI 問 RATE(8)/MCS(57) 時 `req_len` 是 **0**，舊的 `performCommand` 在 `len==0` 時**完全不 copyout**，
+   所以 driver 就算把 130（65 Mbps）寫進緩衝區，client 拿到的還是 0。
+   現在 `req_len==0` 會用 ABI 大小 copyout（RATE/MCS/RSSI/CHANNEL/PHY_MODE/STATE/CURRENT_NETWORK）。
+2. **MCS/PHY_MODE 原本是空的**：`apple80211_mcs_data{version,index}`、`apple80211_phymode_data{version,phy_mode,active_phy_mode}`
+   以前落在「回 success 但不填」那一組。現在填 MCS 7（HT20/1SS 65 Mbps）與 a/b/g/n + active 11n，
+   `Ath10kReply57="len=0 hex=01 00 00 00 07 00 00 00"`。
+3. 順手把 current-network 的 IE 補齊：HT Capability(45) + HT Operation(61) + RSN(48)，
+   `Ath10kCurrentNetIeLen=76`（之前只有 RSN）。
+
+### 6.70.3 真正的牆：airportd 的 vif 清單是空的
+
+`system_profiler SPAirPortDataType` 期間，`Ath10kClientTrace` 顯示 airportd（pid 171）只問
+`g9`(BSSID)、`g1`(SSID)、`g11`(SCAN_RESULT)，而系統 log 留著：
+
+```
+airportd: (IO80211) Apple80211GetVirtualIfListCopy: exit -3903/0xfffff0c1, ifCount[0]
+```
+
+也就是 **airportd 自己那份 virtual interface 清單是 0 筆**，`Transmit Rate` / `MCS Index` 這類
+per-vif getter 根本不會被問到 driver。這與 §4.1 是同一道牆：本 personality 的
+`useAppleRSNSupplicant()` 回 false（13.7 綁不到 legacy in-kernel RSN supplicant class，§6.27），
+所以 Apple 的 vif 狀態機從來沒跑起來；硬走 `prepareBSDInterface` 的 crash guard 會 panic。
+
+**結論：不要再去改 getter 的數值**（那已經對），下一步只有一條 —— 讓
+`Apple80211GetVirtualIfListCopy` 回 ≥1。驗收：`ifCount[0]` → ≥1 且 UI 兩個欄位非 0。
+
+### 6.70.4 UI 可見的實際變化（v304）
+
+```
+PHY Mode: 802.11n
+Supported PHY Modes: 802.11 a/b/g/n
+Channel: 6 (2GHz, 20MHz)
+Transmit Rate: 0      ← 卡在 6.70.3
+MCS Index: 0          ← 卡在 6.70.3
+```
