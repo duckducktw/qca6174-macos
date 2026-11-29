@@ -4363,3 +4363,22 @@ Channel: 6 (2GHz, 20MHz)
 Transmit Rate: 0      ← 卡在 6.70.3
 MCS Index: 0          ← 卡在 6.70.3
 ```
+
+### 6.70.5 試過 §0.4 的 infra node 路線：kext 直接不載入（結論：此路封死）
+
+依 §0.4 的建議，在 `attachPlatformVif()` 內（boot-arg `ath10kinfra=1` 之後）加呼叫
+`Ath10kInfraInterface::createAndAttach(this, this)` —— 目的是讓 registry 出現真正的
+`IO80211InfraInterface` 節點，好讓 airportd 的 `Apple80211GetVirtualIfListCopy` 不再回 `ifCount[0]`。
+
+結果（v305）：`make` 通過、`scripts/check-kext-symbols.py` 也 PASS，但**開機後 serial 的
+`Ath10kMac` 行數 = 0**、`ifconfig -l` 沒有 en1 ⇒ kext 在載入階段就被拒。
+
+原因：`Ath10kInfraInterface` 繼承 `IO80211InfraInterface`，而該類別的 OSMetaClass／符號沒有
+export 給 injected kext；`check-kext-symbols.py` 只看 weak import 與少數 thread-call 符號，
+抓不到這一類。**HANDOFF 規則 6（不要呼叫 createAndAttach）復活，而且是架構級限制**：
+injected kext 不能繼承未 export 的 IO80211InfraInterface。
+
+處置：`git checkout` 還原、`deploy.sh /tmp/vk304` 回到可用版（en1 + 192.168.77.84 + ping 通）。
+⇒ 「UI 的 Transmit Rate / MCS Index」在目前注入式 kext 的架構下**沒有可行路徑**，
+除非改成能載入 IO80211Family 私有類別的注入方式（例如 OpenCore 的 KextPatcher 或
+實際簽章的 driver kit 路線），那不是本專案現有工具鏈能做的事。
