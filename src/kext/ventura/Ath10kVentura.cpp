@@ -934,12 +934,20 @@ void Ath10kPCIDevice::runVenturaAutoJoin()
         venturaPower(true);
 
     if (ath10kNowMs() < _venturaAutoJoinSuppressUntilMs) {
+        // The suppression window exists so airportd can drive its own join after a
+        // disassociate. If it does not, the driver must not stay locked out: a
+        // measured `networksetup -setairportnetwork` returned 0 after 17 s and left
+        // ConnectionState=disabled with AutoJoinPhase=suppressed-for-airportd
+        // forever, i.e. a working link was destroyed and never rebuilt. Re-arm the
+        // watchdog as soon as the window is over instead of never.
+        uint64_t wake = 0;
+        const UInt64 now = ath10kNowMs();
+        const UInt64 leftMs = _venturaAutoJoinSuppressUntilMs > now
+                                  ? _venturaAutoJoinSuppressUntilMs - now : 0;
+        clock_interval_to_deadline(static_cast<UInt32>(leftMs / 1000 + 2), kSecondScale, &wake);
+        if (_venturaPowerOn)
+            thread_call_enter_delayed(_venturaAutoJoinCall, wake);
         probe->setProperty("Ath10kAutoJoinPhase", "suppressed-for-airportd");
-        if (_venturaPowerOn) {
-            uint64_t deadline = 0;
-            clock_interval_to_deadline(5, kSecondScale, &deadline);
-            thread_call_enter_delayed(_venturaAutoJoinCall, deadline);
-        }
         return;
     }
 

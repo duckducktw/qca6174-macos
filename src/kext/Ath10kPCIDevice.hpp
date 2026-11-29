@@ -254,6 +254,10 @@ private:
     void queueWakeRecovery();
     void cancelWakeRecovery();
     static void wakeRecoveryCall(thread_call_param_t,thread_call_param_t);
+    // Direct runtime-stop recovery: terminate + PCI rematch without the PM
+    // dispatcher's admitted-on gate (this VM never produces it).
+    static void runtimeRecoverCall(thread_call_param_t,thread_call_param_t);
+    thread_call_t _runtimeRecoverCall=nullptr;
     static IOReturn prepareWakeRecovery(OSObject *,void *,void *,void *,void *);
     thread_call_t _wakeRecoveryCall=nullptr;
     bool _wakeRecoveryPending=false;

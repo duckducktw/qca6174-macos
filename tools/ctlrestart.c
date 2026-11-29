@@ -5,7 +5,7 @@
 #include <string.h>
 #include <IOKit/IOKitLib.h>
 
-enum { kStatus = 0, kRestart = 14, kClientType = 0xa7100057u, kVersion = 1 };
+enum { kStatus = 0, kAbort = 7, kRestart = 14, kClientType = 0xa7100057u, kVersion = 1 };
 struct Request { uint32_t version, operation, index, length; uint8_t data[512]; };
 struct Response { uint32_t version, stage, phase, flags, count, length; uint8_t local[6], bssid[6]; char error[96]; uint8_t data[512]; };
 
@@ -19,7 +19,10 @@ int main(int argc, char **argv) {
     struct Request req; struct Response resp;
     memset(&req, 0, sizeof(req)); memset(&resp, 0, sizeof(resp));
     req.version = kVersion;
-    req.operation = strcmp(what, "restart") == 0 ? kRestart : kStatus;
+    req.operation = strcmp(what, "restart") == 0 ? kRestart
+                  : (strcmp(what, "stop") == 0 ? kAbort : kStatus);
+    // Magic index: the driver only treats Abort as the runtime-stop test hook for it.
+    if (req.operation == kAbort) req.index = 0xa7;
     size_t outSize = sizeof(resp);
     kr = IOConnectCallStructMethod(conn, 0, &req, sizeof(req), &resp, &outSize);
     printf("op=%s kr=0x%x stage=%u phase=%u flags=0x%x count=%u error=%s\n",

@@ -582,6 +582,8 @@ bool Ath10kPCIDevice::start(IOService *provider)
     _deferredProbeLock=IOLockAlloc();
     if(_deferredProbeLock)_deferredProbeCall=thread_call_allocate_with_options(
         deferredProbeCall,this,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+    if(_deferredProbeLock)_runtimeRecoverCall=thread_call_allocate_with_options(
+        runtimeRecoverCall,this,THREAD_CALL_PRIORITY_KERNEL,0);
     if(_deferredProbeLock)_wakeRecoveryCall=thread_call_allocate_with_options(
         wakeRecoveryCall,this,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
     if(!_probePowerLock || !_deferredProbeLock || !_deferredProbeCall || !_wakeRecoveryCall ||
@@ -1700,16 +1702,40 @@ void Ath10kPCIDevice::endWMIRuntime(const char *reason)
         gRuntimeRecoveryAttempts = 0;
     }
     const bool recoveryBudget = gRuntimeRecoveryAttempts < 3;
-    if (restartOnStop && recoveryBudget && !_dmaQuarantine && !_reprobeRequested && powerRestartAllowed() &&
+    // powerRestartAllowed() is only true after the PM dispatcher promoted _powerIOBlock
+    // to 2, which needs a root/device power notification this VM never sends (measured
+    // Ath10kRuntimeRestartWhy="onStop=1 block=0 ..." on an injected stop: every gate
+    // open, block still at its initial 0). Treat "no suspend pending" as admissible too,
+    // otherwise the hook can never fire here.
+    const bool powerAdmissible = powerRestartAllowed() || !powerIOBlocked();
+    if (restartOnStop && recoveryBudget && !_dmaQuarantine && !_reprobeRequested && powerAdmissible &&
         _power.deviceOn && !_power.rootSleeping && !_deferredProbeStopping) {
         ++gRuntimeRecoveryAttempts;
         _power.needsRestart = true;
         setProperty("Ath10kRuntimeRestart", "requested");
         setProperty("Ath10kRuntimeRestarts", static_cast<UInt64>(gRuntimeRecoveryAttempts), 32);
-        queueWakeRecovery();
+        // Terminate + rematch directly (see runtimeRecoverCall): the sleep/wake path
+        // needs a PM admission this VM never grants. Two seconds lets the teardown
+        // above finish before the PCI device is retired.
+        if (_runtimeRecoverCall != nullptr) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(2, kSecondScale, &deadline);
+            thread_call_enter_delayed(_runtimeRecoverCall, deadline);
+        } else {
+            queueWakeRecovery();
+        }
     } else {
         setProperty("Ath10kRuntimeRestart",
                     _dmaQuarantine ? "quarantined" : (!recoveryBudget ? "rate-limited" : "disabled-by-policy"));
+        // Which gate refused? Without this the hook's refusal is indistinguishable
+        // from a disabled policy, and a real fault would silently keep the radio dead.
+        char why[128];
+        snprintf(why, sizeof(why), "onStop=%u block=%u devOn=%u sleep=%u stop=%u latch=%u budget=%u q=%u",
+                 restartOnStop ? 1u : 0u, static_cast<unsigned>(_powerIOBlock),
+                 _power.deviceOn ? 1u : 0u, _power.rootSleeping ? 1u : 0u,
+                 _deferredProbeStopping ? 1u : 0u, _reprobeRequested ? 1u : 0u,
+                 recoveryBudget ? 1u : 0u, _dmaQuarantine ? 1u : 0u);
+        setProperty("Ath10kRuntimeRestartWhy", why);
     }
 #ifdef ATH10K_NATIVE
     // DMA/IRQ are quiesced above. Report failure through WCL even though the

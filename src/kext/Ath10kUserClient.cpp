@@ -140,6 +140,15 @@ IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,vo
   if(self->_controlOwner && self->_controlOwner!=who)return kIOReturnNotPermitted;
   return self->requestDeviceRestart()?kIOReturnSuccess:kIOReturnNotReady;
  }
+ if(r.operation==Abort && r.index==0xa7){
+  // Test hook: stop the runtime the way a real firmware fault does - endWMIRuntime
+  // with _reprobeRequested still false - so the recovery hook (queueWakeRecovery)
+  // can be measured end to end. Guarded by a magic index so ordinary Abort is
+  // untouched.
+  if(!self->_wmiLive.active)return kIOReturnNotReady;
+  if(self->_wmiWorkLoop)self->_wmiWorkLoop->runAction(controlWMIRuntime,self,const_cast<char *>("injected-stop"));
+  return kIOReturnSuccess;
+ }
 #ifdef ATH10K_NATIVE
  // Native WCL owns association and keys; diagnostic clients are read-only.
  return kIOReturnNotPermitted;
