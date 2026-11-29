@@ -4382,3 +4382,48 @@ injected kext 不能繼承未 export 的 IO80211InfraInterface。
 ⇒ 「UI 的 Transmit Rate / MCS Index」在目前注入式 kext 的架構下**沒有可行路徑**，
 除非改成能載入 IO80211Family 私有類別的注入方式（例如 OpenCore 的 KextPatcher 或
 實際簽章的 driver kit 路線），那不是本專案現有工具鏈能做的事。
+
+---
+
+## 6.71 第七十二輪（v306–v313）：手動連線修好、fault 路徑的復原真的驗過
+
+### 6.71.1 手動連線（`networksetup -setairportnetwork`）
+
+實測：rc=0、花 17 秒，但結束時 `ConnectionState="disabled"`、`AutoJoinPhase="suppressed-for-airportd"`、
+en1 沒有 IP —— 也就是**把原本好好的連線弄掉**。根因：airportd 每次 join 前都先 DISASSOCIATE，
+`venturaDisassociate()` 就開 15 秒抑制窗，而 watchdog 在窗內**只 return、不再排下一次**。
+修法（v306）：窗內依剩餘時間 `+2 s` 重排 `_venturaAutoJoinCall`。驗收：join 後 30 秒仍在抑制，
+55 秒後 `AutoJoinPhase=up`、`connected-wpa2`、192.168.77.84 回來、`ping -S` 2/2。
+
+### 6.71.2 真正走 fault 路徑的復原（不是人為 restart）
+
+新增測試鉤子：AthControl `Abort` + `index=0xa7`（工具 `ctlrestart stop`）→
+`runAction(controlWMIRuntime, "injected-stop")` → `endWMIRuntime()` 在 `_reprobeRequested` 仍為 false
+的情況下收掉 runtime，跟真的韌體故障同一條路。
+
+逐步量到並修掉的三個拒絕點：
+
+| 版本 | 現象 | 原因 |
+|---|---|---|
+| v308 | `Ath10kRuntimeRestart="disabled-by-policy"` | hook 的 gate 沒過 |
+| v309 | 加了 `Ath10kRuntimeRestartWhy`：`onStop=1 block=0 devOn=1 sleep=0 stop=0 latch=0 budget=1 q=0` | 全部開、只有 `powerRestartAllowed()`（要 `_powerIOBlock==2`）不成立 |
+| v310 | hook 改成 `powerRestartAllowed() \|\| !powerIOBlocked()` → `requested`、`RuntimeRestarts=1` | 但 rematch 沒發生：`prepareWakeRecovery()` 用同一個 gate 拒絕 |
+| v311/v312 | 兩處都放寬、加 `Ath10kWakeRecoveryWhy` | 仍沒有 terminate（sleep/wake 那條路在這台機器不可用） |
+| v313 | 新增 `runtimeRecoverCall`：latch `_reprobeRequested`、延 2 秒、直接 `terminate(kIOServiceRequired)` | **成功** |
+
+### 6.71.3 驗收（v313，`80550e70…`，HEAD `ed6c5bb`）
+
+連續兩次 `sudo /tmp/ctlrestart stop`：
+
+```
+cycle 1: Ath10kCreateIfaceCalls 1 -> 2, Ath10kRecoveryPhase=ready,
+         connected-wpa2, inet 192.168.77.84, ping -S 2/2 (7.6–19.0 ms)
+cycle 2: Ath10kCreateIfaceCalls 2 -> 3, 其餘同上，ping 2/2 (11.2–16.0 ms)
+```
+
+### 6.71.4 兩個新踩到的坑
+
+- **`ctlrestart status` 會拆連線**：control client 關閉時 `controlAction(input==nullptr)` 會
+  `requestDisconnect`，測試時不要先跑 status。
+- **VM 的 `nvram boot-args` 不跨重開機**：先前 `ath10kpub=1` 沒生效也是這個原因；boot-arg 型實驗
+  要改成 runtime 觸發。

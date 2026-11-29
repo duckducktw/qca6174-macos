@@ -10,8 +10,8 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 因此 System Settings 的 `Transmit Rate` / `MCS Index` 顯示 0，AWDL/AirDrop/漫遊/PMF 都沒有。
 
 - Repo：`~/Data/Dev/qca6174-native`（GitHub `duckducktw/qca6174-macos`），分支 `ventura-io80211`
-- HEAD：`d2d4d6b` — **已推上 origin**（local == `origin/ventura-io80211`）
-- 目前部署：**v304**，`Ath10kMac` sha256 `346956cbc12c212430c997bc393f8dbb8ca45f660429c161a009c72d88434f1d`
+- HEAD：`ed6c5bb` — **已推上 origin**（local == `origin/ventura-io80211`）
+- 目前部署：**v313**，`Ath10kMac` sha256 `80550e702a6bbc4d579723181200af010dbf5816c006182b5235887df7960d18`
 - 逐輪實驗紀錄：`docs/HANDOFF.md` §6.x（本檔只寫現況與規則）
 
 ---
@@ -62,6 +62,17 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
    `data-tx-completion-timeout` → 整個 WMI runtime 收掉。現在記 `Ath10kDataTxDrainDropped` 後放手；
    真正該致命的只有 `ce-timeout`（韌體連命令都沒讀）。
 
+11. **auto-join 的抑制窗不可以「到期後不再重排」。** `venturaDisassociate()` 每次都會開 15 秒
+    `Ath10kAutoJoinSuppressUntilMs`（airportd 每次 join 前都先 disassociate），舊碼在窗內直接 return、
+    不再排下一次 watchdog ⇒ 手動 `networksetup -setairportnetwork` 會把好好的連線弄掉而且永遠不回來
+    （實測 rc=0、17 秒、`ConnectionState=disabled`、`AutoJoinPhase=suppressed-for-airportd`）。v306 修：
+    窗內也照剩餘時間重排。
+12. **runtime stop 的復原不要只依賴 `powerRestartAllowed()`。** 那需要 `_powerIOBlock==2`，而這台 VM
+    從來不發那個 PM 通知（`Ath10kRuntimeRestartWhy="onStop=1 block=0 …"`），`prepareWakeRecovery()`
+    也用同一個 gate 拒絕 ⇒ hook 會「requested 但什麼都沒發生」。v313 改成
+    `powerRestartAllowed() || !powerIOBlocked()`，並用 `runtimeRecoverCall` 直接
+    `terminate(kIOServiceRequired)` 讓 IOKit rematch。
+
 ---
 
 ## 3. 陷阱（照做，不要重新踩）
@@ -82,6 +93,10 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 - **guest 的 ssh 會在某些 Wi-Fi 操作後打不通**（`banner exchange` timeout，但 serial 還在長、
   qemu 還活著）：先看 `/tmp/ventura-vm.serial` 是不是被 airportd 的 `newUserClient`／`SCAN_RESULT`
   洗版，再決定要不要直接重開 VM（`pkill qemu-system-x86_64` → `boot_vm.sh`）。不要一直重試 ssh。
+- **`ctlrestart status` 會斷線**：control client 一關閉就走 `controlAction(input==nullptr)` 的
+  disconnect 路徑，測試時不要先跑 `status`（會把連線拆掉、偶爾卡在 `disconnect-ce-state`）。
+- **VM 的 `nvram boot-args` 不會跨重開機保留**：`ath10kpub=1`、`ath10kinjectstop=…` 這類開機參數寫了
+  也沒用（下次開機就回預設）。要用 boot-arg 做的實驗請改成 runtime 觸發（例如 AthControl 操作）。
 - **PSK 只用 stdin 管線傳**，不要寫進命令列或貼進聊天（本檔不記任何憑證值）。
 - **部署後至少等 150 秒**再讀屬性，否則會讀到開機中途的暫態（曾誤判成 `disabled` / `legacy`）。
 - **`s.phyReason` 會被後面的 `ht-common-capabilities` 覆蓋**，想診斷 40 MHz 閘門要另開屬性。
