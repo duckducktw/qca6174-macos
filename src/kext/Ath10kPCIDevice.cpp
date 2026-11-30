@@ -13,7 +13,26 @@ extern "C" kmod_info_t kmod_info;
 
 #if defined(ATH10K_VENTURA) || defined(ATH10K_NATIVE)
 #define super IO80211Controller
-OSDefineMetaClassAndStructors(Ath10kPCIDevice, IO80211Controller)
+// Recovery switch: boot with -ath10koff, or in Safe Mode (-x), and this class is
+// never instantiated. IO80211Controller::init()/free() run around probe(), so a
+// probe-only check would be too late to rescue a machine that panics there.
+static bool ath10kDisabledByBootArg()
+{
+    UInt32 value=0;
+    if(PE_parse_boot_argn("-ath10koff",&value,sizeof(value)))return true;
+    return PE_parse_boot_argn("-x",&value,sizeof(value));
+}
+OSDefineMetaClassWithInit(Ath10kPCIDevice, IO80211Controller, )
+OSObject *Ath10kPCIDevice::MetaClass::alloc() const
+{
+    if(ath10kDisabledByBootArg()){
+        IOLog("Ath10kMac: disabled by -ath10koff or Safe Mode\n");
+        return nullptr; // IOKit skips the personality; the card stays untouched.
+    }
+    return new Ath10kPCIDevice;
+}
+Ath10kPCIDevice::Ath10kPCIDevice() : IO80211Controller(&gMetaClass)
+{ gMetaClass.instanceConstructed(); }
 #else
 #define super IOEthernetController
 OSDefineMetaClassAndStructors(Ath10kPCIDevice, IOEthernetController)
@@ -129,6 +148,9 @@ static bool ath10kNativePCIIdentity(UInt16 vendor,UInt16 device,UInt16 subsystem
 
 IOService *Ath10kPCIDevice::probe(IOService *provider, SInt32 *score)
 {
+#ifdef ATH10K_NATIVE
+    if(ath10kDisabledByBootArg())return nullptr;
+#endif
     // Kernel logging is not observable on every host, so expose the match
     // decision through the registry as well.
     if (provider) provider->setProperty("Ath10kProbeEntry", kOSBooleanTrue);
@@ -171,6 +193,9 @@ IOService *Ath10kPCIDevice::probe(IOService *provider, SInt32 *score)
 
 bool Ath10kPCIDevice::start(IOService *provider)
 {
+#ifdef ATH10K_NATIVE
+    if(ath10kDisabledByBootArg())return false;
+#endif
     if(auto *country=OSDynamicCast(OSString,getProperty("Ath10kCountryCode"))){
         const char *value=country->getCStringNoCopy();
         _regulatory.country=Ath10k::regulatoryCountry(value);
