@@ -219,10 +219,10 @@ static IOReturn nativeVersion(apple80211_version_data *data,const char *value) {
     data->string_len=strlcpy(data->string,value,sizeof(data->string));return kIOReturnSuccess;
 }
 IOReturn Ath10kPCIDevice::getDRIVER_VERSION(IO80211SkywalkInterface *,apple80211_version_data *data) {
-    return nativeVersion(data,"Ath10kMac Sequoia WCL experimental");
+    return nativeVersion(data,"Ath10kMac WCL experimental");
 }
 IOReturn Ath10kPCIDevice::getHARDWARE_VERSION(IO80211SkywalkInterface *,apple80211_version_data *data) {
-    return nativeVersion(data,_deviceId==0x3e?"Qualcomm Atheros QCA6174 Lite-On 11ad:0807":"Qualcomm Atheros QCA9377 Lunnen 1a3b:2b51");
+    return nativeVersion(data,_subsystemVendorId==0x1043?"Qualcomm Atheros QCA6174 ASUS 1043:86cd":_deviceId==0x3e?"Qualcomm Atheros QCA6174 Lite-On 11ad:0807":"Qualcomm Atheros QCA9377 Lunnen 1a3b:2b51");
 }
 IOReturn Ath10kPCIDevice::getCARD_CAPABILITIES(IO80211SkywalkInterface *,apple80211_capability_data *data) {
     if(!data)return kIOReturnBadArgument;bzero(data,sizeof(*data));data->version=APPLE80211_VERSION;
@@ -424,7 +424,8 @@ bool Ath10kNativeInterface::prepareRegistrationInfo(const IOSkywalkEthernetInter
     if(copyRegistrationInfo(&registration)!=kIOReturnSuccess)return false;
     auto *owned=mExpansionData2->fRegistrationInfo;
     if(!owned)return false;
-    static_assert(sizeof(IOSkywalkNetworkInterface::RegistrationInfo)==0x108,"network registration prefix");
+    // Both stock copyRegistrationInfo paths were checked: 0x108 prefix, 0x130 Ethernet.
+    static_assert(sizeof(IOSkywalkNetworkInterface::RegistrationInfo)>=0x108,"network registration prefix");
     static_assert(sizeof(IOSkywalkEthernetInterface::RegistrationInfo)==0x130,"Ethernet registration size");
     _registrationLoan=reinterpret_cast<IOSkywalkNetworkInterface::RegistrationInfo *>(owned);
     mExpansionData->fRegistrationInfo=_registrationLoan;
@@ -525,7 +526,12 @@ IOWorkLoop *Ath10kNativeInterface::getWorkLoop() const {
     return controller?controller->getWorkQueue():nullptr;
 }
 IOReturn Ath10kNativeInterface::perform(AthNativeOp op,void *data){return controller?controller->nativeRequest(op,data):kIOReturnNotAttached;}
+#ifdef ATH10K_TAHOE
+// AppleBCMWLANSkywalkInterface passes this same reference to setCurEtheraddr(ether_addr &).
+IOReturn Ath10kNativeInterface::setMacAddress(mloAddrArray &address) {
+#else
 IOReturn Ath10kNativeInterface::setMacAddress(ether_addr &address) {
+#endif
     return controller?controller->nativeRequest(AthNativeOp::MACSet,&address):kIOReturnNotAttached;
 }
 IONetworkInterface *Ath10kPCIDevice::createInterface() {
@@ -547,8 +553,9 @@ bool Ath10kPCIDevice::prepareNativeInterface() {
     bcopy(_wmiInit.mac,_nativeMACCurrent,6);_nativeMACValid=true;
     // Strict profile/OS guard; unrelated adapters must not enter the WCL path.
     const bool lunnen9377=_vendorId==0x168c && _deviceId==0x42 && _subsystemVendorId==0x1a3b && _subsystemId==0x2b51;
+    const bool asus6174=_vendorId==0x168c && _deviceId==0x3e && _subsystemVendorId==0x1043 && _subsystemId==0x86cd;
     const bool liteon6174=_vendorId==0x168c && _deviceId==0x3e && _subsystemVendorId==0x11ad && _subsystemId==0x0807;
-    if(!lunnen9377 && !liteon6174)return false;
+    if(!lunnen9377 && !liteon6174 && !asus6174)return false;
     _nativeGate=IOCommandGate::commandGate(this);
     if(!_nativeGate || getWorkLoop()->addEventSource(_nativeGate)!=kIOReturnSuccess)return false;
     // BSD preparation is a WCL operation and requires the IO80211 queue gate.
@@ -576,7 +583,11 @@ bool Ath10kPCIDevice::prepareNativeInterface() {
     _nativeInterface->_baseStarted=true;
     _nativeStarted=true;_networkEnabled=true;
     _networkInterface->registerService();
+#ifdef ATH10K_TAHOE
+    setProperty("Ath10kNativeABI","Tahoe-26-WCL-experimental");
+#else
     setProperty("Ath10kNativeABI","Sequoia-15.2-WCL-experimental");
+#endif
     return true;
 }
 // Called synchronously after complete WMI validation under the radio gate.
@@ -1042,7 +1053,7 @@ IOReturn Ath10kPCIDevice::nativeCurrentAPInfo(AthNativeOp op,void *data) {
         input.htRates=s.htRates;input.htRateCount=s.htEnabled?s.htRateCount:0;
         input.vhtMap=s.vhtEnabled?s.vhtTxMap:0xffff;
         if(s.secure){input.rsn=s.ap.rsn;input.rsnLength=s.ap.rsnLength;}
-        return nativeExtendedBSS(input,data,0x1e0)?kIOReturnSuccess:kIOReturnBadArgument;}
+        return nativeExtendedBSS(input,data,kNativeExtendedBSSBytes)?kIOReturnSuccess:kIOReturnBadArgument;}
     default:return kIOReturnUnsupported;
     }
 }
@@ -1055,14 +1066,23 @@ IOReturn Ath10kPCIDevice::nativeLinkStateUpdate(void *data) {
         // its AP/link after cancel or teardown; key replacement is still associated.
         if(!Ath10k::connectionAssociated(_connection))return kIOReturnNotReady;
         if(!Ath10k::sameMAC(bytes,_connection.bssid))return kIOReturnBadArgument;
+#ifdef ATH10K_TAHOE
+        // Stock Tahoe handler owns the +0xc reason and +0x10 debounce fields.
+        return static_cast<IO80211InfraInterface *>(_nativeInterface)->IO80211InfraInterface::setWCL_LINK_STATE_UPDATE(static_cast<apple80211_wcl_update_link_state *>(data));
+#else
         if(bytes[8])_nativeInterface->setCurrentApAddress(reinterpret_cast<ether_addr *>(data));
         if(bytes[7])_nativeInterface->setLinkState(kIO80211NetworkLinkUp,0,false,0);
+#endif
     }else{
+#ifdef ATH10K_TAHOE
+        return static_cast<IO80211InfraInterface *>(_nativeInterface)->IO80211InfraInterface::setWCL_LINK_STATE_UPDATE(static_cast<apple80211_wcl_update_link_state *>(data));
+#else
         // WCL deliberately sends an all-zero BSSID for down. Keep this
         // idempotent during/after teardown and preserve its debounce interval.
         _nativeInterface->setCurrentApAddress(nullptr);
         UInt32 debounce=AirportWCL::read32(bytes+12);
         _nativeInterface->setLinkState(kIO80211NetworkLinkDown,0,debounce!=0,debounce);
+#endif
     }
     return kIOReturnSuccess;
 }
@@ -1540,7 +1560,17 @@ void Ath10kPCIDevice::serviceNativeNotifications(UInt64 now) {
     }
     if(up && s.signalDbm!=INT32_MIN && s.beaconFrameSerial!=_nativeReportedBeacon &&
        UInt32(s.beaconFrameSerial-_nativeReportedBeacon)>=8){
-        AirportWCL::SequoiaLqmUpdate update{};update.rssiValid=1;update.rssi=s.signalDbm;
+#ifdef ATH10K_TAHOE
+        AirportWCL::TahoeLqmUpdate update{};
+        // Only real beacons advance the serial, so a dead AP still times out.
+        // The serial restarts per association; bound a wrapped difference.
+        const UInt32 beacons=UInt32(s.beaconFrameSerial-_nativeReportedBeacon);
+        update.receivedDelta=update.scheduledDelta=beacons>1000?1:beacons;
+        update.beaconValid=update.snapshotValid=update.countersValid=1;
+#else
+        AirportWCL::SequoiaLqmUpdate update{};
+#endif
+        update.rssiValid=1;update.rssi=s.signalDbm;
         if(post(AirportWCL::LqmUpdate,&update,sizeof(update)))_nativeReportedBeacon=s.beaconFrameSerial;
     }
     if((_nativeWasUp || (_nativeLinkUpSent && !_nativeJoinPending)) && !up){

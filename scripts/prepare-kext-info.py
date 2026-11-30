@@ -5,7 +5,7 @@ from pathlib import Path
 import plistlib
 
 
-def prepare(native, destination, diagnostic_stage=0, p256_diagnostic=False, ventura=False):
+def prepare(native, destination, diagnostic_stage=0, p256_diagnostic=False, ventura=False, tahoe=False):
     if diagnostic_stage not in range(5):
         raise ValueError('unknown diagnostic stage')
     if p256_diagnostic != (diagnostic_stage == 4) or (p256_diagnostic and not native):
@@ -46,6 +46,9 @@ def prepare(native, destination, diagnostic_stage=0, p256_diagnostic=False, vent
         })
         liteon = dict(personality)
         liteon.update({'IOPCIMatch': '0x003e168c', 'IOPCISecondaryMatch': '0x080711ad'})
+        if tahoe:
+            asus = dict(personality)
+            asus.update({'IOPCIMatch': '0x003e168c', 'IOPCISecondaryMatch': '0x86cd1043'})
         if p256_diagnostic:
             info['OSBundleLibraries'] = {key: info['OSBundleLibraries'][key] for key in (
                 'com.apple.iokit.IOPCIFamily', 'com.apple.kpi.iokit', 'com.apple.kpi.libkern',
@@ -56,6 +59,8 @@ def prepare(native, destination, diagnostic_stage=0, p256_diagnostic=False, vent
         info['IOKitPersonalities'] = {'Lunnen-QCA9377': personality}
         if not p256_diagnostic:
             info['IOKitPersonalities']['LiteOn-QCA6174'] = liteon
+        if tahoe:
+            info['IOKitPersonalities'] = {'ASUS-QCA6174-86cd': asus}
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(plistlib.dumps(info, sort_keys=False))
@@ -68,6 +73,7 @@ if __name__ == '__main__':
     parser.add_argument('--diagnostic-stage', type=int, choices=[0, 1, 2, 3, 4], default=0)
     parser.add_argument('--p256-diagnostic', action='store_true')
     parser.add_argument('--ventura', action='store_true')
+    parser.add_argument('--tahoe', action='store_true')
     args = parser.parse_args()
     prepare(bool(args.native), args.destination, args.diagnostic_stage,
-            args.p256_diagnostic, args.ventura)
+            args.p256_diagnostic, args.ventura, args.tahoe)

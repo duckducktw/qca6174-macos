@@ -3,6 +3,7 @@ PROJ_ROOT := $(shell pwd)
 BUILD_DIR := $(PROJ_ROOT)/build
 NATIVE ?= 1
 VENTURA ?= 0
+TAHOE ?= 0
 DIAGNOSTIC_STAGE ?= 0
 P256_DIAGNOSTIC ?= 0
 ifeq ($(P256_DIAGNOSTIC),1)
@@ -25,6 +26,9 @@ BUILD_DIR := $(PROJ_ROOT)/build/native
 endif
 ifeq ($(VENTURA),1)
 BUILD_DIR := $(PROJ_ROOT)/build/ventura
+endif
+ifeq ($(TAHOE),1)
+BUILD_DIR := $(PROJ_ROOT)/build/tahoe
 endif
 OUT_DIR   := $(BUILD_DIR)/out
 OUT_KEXT  := $(OUT_DIR)/Ath10kMac.kext
@@ -79,6 +83,9 @@ ifeq ($(NATIVE),1)
 ifeq ($(VENTURA),1)
 else
 CXXFLAGS += -DATH10K_NATIVE=1 -I$(PROJ_ROOT)/vendor/itlwm
+ifeq ($(TAHOE),1)
+CXXFLAGS += -DATH10K_TAHOE=1
+endif
 NATIVE_OBJECT := $(BUILD_DIR)/Ath10kNative.o $(BUILD_DIR)/Ath10kSAEWorker.o $(BUILD_DIR)/Ath10kSAESession.o $(BUILD_DIR)/Ath10kNativeSAEPreparation.o $(BUILD_DIR)/Ath10kP256CheckJob.o $(BUILD_DIR)/Ath10kPMFSession.o
 endif
 endif
@@ -197,7 +204,7 @@ native-preflight:
 
 $(OUT_BIN): Makefile $(OBJS) Ath10kMac.kext/Contents/Info.plist scripts/prepare-kext-info.py
 	@mkdir -p "$(OUT_KEXT)/Contents/MacOS"
-	$(PYTHON) scripts/prepare-kext-info.py $(NATIVE) "$(OUT_KEXT)/Contents/Info.plist" --diagnostic-stage $(DIAGNOSTIC_STAGE) $(if $(filter 1,$(P256_DIAGNOSTIC)),--p256-diagnostic,) $(if $(filter 1,$(VENTURA)),--ventura,)
+	$(PYTHON) scripts/prepare-kext-info.py $(NATIVE) "$(OUT_KEXT)/Contents/Info.plist" --diagnostic-stage $(DIAGNOSTIC_STAGE) $(if $(filter 1,$(P256_DIAGNOSTIC)),--p256-diagnostic,) $(if $(filter 1,$(VENTURA)),--ventura,) $(if $(filter 1,$(TAHOE)),--tahoe,)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
 
 clean:

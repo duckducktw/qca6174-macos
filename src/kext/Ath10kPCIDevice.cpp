@@ -139,10 +139,21 @@ static bool ath10kRegistryPCIID(IOService *provider,const char *key,UInt16 &valu
 }
 
 #ifdef ATH10K_NATIVE
+// Private vtables are verified per Darwin minor; never match an unverified one.
+static bool ath10kNativeKernelSupported()
+{
+#ifdef ATH10K_TAHOE
+    return version_major==25 && version_minor==6; // verified against 25G342 (26.7.3)
+#else
+    return version_major==24 && version_minor>=2;
+#endif
+}
+
 static bool ath10kNativePCIIdentity(UInt16 vendor,UInt16 device,UInt16 subsystemVendor,UInt16 subsystem)
 {
     return vendor==0x168c && ((device==0x42 && subsystemVendor==0x1a3b && subsystem==0x2b51) ||
-        (device==0x3e && subsystemVendor==0x11ad && subsystem==0x0807));
+        (device==0x3e && subsystemVendor==0x11ad && subsystem==0x0807) ||
+        (device==0x3e && subsystemVendor==0x1043 && subsystem==0x86cd));
 }
 #endif
 
@@ -170,7 +181,7 @@ IOService *Ath10kPCIDevice::probe(IOService *provider, SInt32 *score)
 #ifdef ATH10K_NATIVE
     // Reject foreign subsystem/OS before opening PCI or starting firmware DMA.
     UInt16 subsystemVendor=0,subsystem=0;
-    if(version_major!=24 || version_minor<2 ||
+    if(!ath10kNativeKernelSupported() ||
        !ath10kRegistryPCIID(pci,"subsystem-vendor-id",subsystemVendor) ||
        !ath10kRegistryPCIID(pci,"subsystem-id",subsystem) ||
        !ath10kNativePCIIdentity(vendor,device,subsystemVendor,subsystem))return nullptr;
@@ -213,7 +224,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
     provider->setProperty("Ath10kStartPhase", "entry");
 
 #ifdef ATH10K_NATIVE
-    if (version_major!=24 || version_minor<2) return false;
+    if (!ath10kNativeKernelSupported()) return false;
     UInt32 diagnosticStage = 0;
     if (auto *stage = OSDynamicCast(OSNumber, getProperty("Ath10kDiagnosticStage")))
         diagnosticStage = stage->unsigned32BitValue();
