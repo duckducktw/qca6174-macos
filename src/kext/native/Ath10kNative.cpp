@@ -540,7 +540,7 @@ IONetworkInterface *Ath10kPCIDevice::createInterface() {
     OSSafeReleaseNULL(interface);return nullptr;
 }
 bool Ath10kPCIDevice::prepareNativeInterface() {
-    _nativeStopping=false;_nativeReadyRequested=_nativeAbortRequested=_nativeReadyResetSent=_nativeReadyRepeat=_nativeReadyRepeated=false;
+    _nativeStopping=false;_nativeReadyRequested=_nativeUnavailable=_nativeAbortRequested=_nativeReadyResetSent=_nativeReadyRepeat=_nativeReadyRepeated=false;
     _nativeAssocSent=_nativeBeaconSent=_nativeJoinBSSSent=_nativeLinkUpSent=false;
     _nativeWasUp=_nativeDeauthSent=_nativeJoinFailed=false;
     _nativeScanResultIndex=_nativeScanResultsEmitted=0;_nativeScanStreamed=false;_nativePostError=kIOReturnSuccess;
@@ -583,7 +583,7 @@ bool Ath10kPCIDevice::prepareNativeInterface() {
     _nativeInterface->_baseStarted=true;
     _nativeStarted=true;_networkEnabled=true;
     _networkInterface->registerService();
-    #ifdef ATH10K_TAHOE
+#ifdef ATH10K_TAHOE
     setProperty("Ath10kNativeABI","Tahoe-26-WCL-experimental");
 #else
     setProperty("Ath10kNativeABI","Sequoia-15.2-WCL-experimental");
@@ -1020,7 +1020,11 @@ IOReturn Ath10kPCIDevice::nativeRequest(AthNativeOp op,void *data) {
     const bool joinRequest=op==AthNativeOp::setWCL_ASSOCIATE;
     if(joinRequest)setProperty("Ath10kNativeJoinDispatchSeen",true);
     if(scan)setProperty("Ath10kNativeScanDispatchSeen",true);
-    if(!_nativeGate || _nativeStopping || powerIOBlocked() || !_wmiLive.active){
+    // airportd reads the power setting while waking; an error there means "off"
+    // and cancels auto-join. The setting itself does not need the radio.
+    if(op==AthNativeOp::PowerGet && data && _nativeGate && !_nativeStopping && _nativeStarted &&
+       (_resuming || powerIOBlocked() || !_wmiLive.active))return nativePowerGet(data);
+    if(!_nativeGate || _nativeStopping || _resuming || powerIOBlocked() || !_wmiLive.active){
         if(scan)setProperty("Ath10kNativeScanReturn",UInt64(kIOReturnNotReady),32);
         return kIOReturnNotReady;
     }
@@ -1029,6 +1033,11 @@ IOReturn Ath10kPCIDevice::nativeRequest(AthNativeOp op,void *data) {
     if(joinRequest)setProperty("Ath10kNativeJoinReturn",UInt64(result),32);
     if(op==AthNativeOp::MACSet)setProperty("Ath10kNativeMACReturn",UInt64(result),32);
     return result;
+}
+IOReturn Ath10kPCIDevice::nativePowerGet(void *data) const {
+    auto d=static_cast<apple80211_power_data *>(data);
+    bzero(d,sizeof(*d));d->version=1;d->num_radios=1;d->power_state[0]=_nativeRadioOn?1:0;
+    return kIOReturnSuccess;
 }
 IOReturn Ath10kPCIDevice::nativeAction(OSObject *target,void *op,void *data,void *,void *) {
     auto self=OSDynamicCast(Ath10kPCIDevice,target);
@@ -1196,7 +1205,7 @@ IOReturn Ath10kPCIDevice::nativeRequestGated(AthNativeOp op,void *data) {
         // The boot-time event usually predates its registration: repeat it once.
         if(!_nativeReadyRepeated){_nativeReadyRepeat=true;requestNativeService();}
         return kIOReturnSuccess;
-    case N::PowerGet:{auto d=static_cast<apple80211_power_data *>(data);bzero(d,sizeof(*d));d->version=1;d->num_radios=1;d->power_state[0]=_nativeRadioOn?1:0;return kIOReturnSuccess;}
+    case N::PowerGet:return nativePowerGet(data);
     case N::PowerSet:{auto d=static_cast<apple80211_power_data *>(data);if(d->num_radios!=1 || d->power_state[0]>1)return kIOReturnBadArgument;
         _nativeRadioOn=d->power_state[0];if(!_nativeRadioOn){_wmiScan.cancelRequested=true;s.cancelRequested=true;s.portAuthorized=false;discardNativeSecurity();networkLink(false);}
         return kIOReturnSuccess;}
@@ -1374,8 +1383,8 @@ IOReturn Ath10kPCIDevice::nativeServiceRadioAction(OSObject *owner,void *,void *
     // The sleep caller raises the atomic block before it can acquire radio.
     // Do not progress crypto or publish join success in that handoff window.
     // Once radio quiescence completes, inactive-runtime terminal events still run.
-    if(self->powerIOBlocked() && self->_wmiLive.active)return kIOReturnNotReady;
-    if(self->_nativeStopping || (!self->_wmiLive.active && !self->_nativeWasUp && !self->_nativeJoinPending && !self->_nativeScanPending && !self->_nativeLinkUpSent && !self->_nativeAbortRequested))return kIOReturnNotReady;
+    if(self->_resuming || (self->powerIOBlocked() && self->_wmiLive.active))return kIOReturnNotReady;
+    if(self->_nativeStopping || (!self->_wmiLive.active && !self->_nativeWasUp && !self->_nativeJoinPending && !self->_nativeScanPending && !self->_nativeLinkUpSent && !self->_nativeAbortRequested && !self->_nativeResetRequested))return kIOReturnNotReady;
     self->serviceNative(Ath10k::uptimeNS()/1000000u);
     if(self->_nativePostError!=kIOReturnSuccess){
         self->_nativeServicePending=true;return kIOReturnNoMemory;
@@ -1471,7 +1480,9 @@ void Ath10kPCIDevice::serviceNativeNotifications(UInt64 now) {
         }
         return false;
     };
-    if(_nativeReadyRequested && !_nativeReadyPublished && _wmiLive.active){
+    // After wake, airportd scans within milliseconds of DriverAvailable.
+    if(_nativeReadyRequested && !_nativeReadyPublished && _wmiLive.active &&
+       (!_nativeUnavailable || (_wmiScan.completed && !_wmi.credits.outstanding))){
         if(!_nativeReadyResetSent){
             UInt32 reset=1;
             if(post(AirportWCL::ResetInterface,&reset,sizeof(reset)))_nativeReadyResetSent=true;
@@ -1479,7 +1490,7 @@ void Ath10kPCIDevice::serviceNativeNotifications(UInt64 now) {
         if(_nativeReadyResetSent){
             AirportWCL::DriverAvailability ready{};ready.version=3;ready.available=1;ready.reason=0xe0821803;
             if(post(AirportWCL::DriverAvailable,&ready,sizeof(ready))){
-                _nativeReadyPublished=true;_nativeReadyRequested=false;
+                _nativeReadyPublished=true;_nativeReadyRequested=false;_nativeUnavailable=false;
             }
         }
     }
@@ -1609,8 +1620,45 @@ void Ath10kPCIDevice::serviceNativeNotifications(UInt64 now) {
         }
     }
     if(up){_nativeWasUp=true;bcopy(s.bssid,_nativeLastBSSID,6);}
+    // Firmware is about to be rebuilt after sleep. Tell WCL only once every
+    // event of the old instance has been delivered; it then drops stale jobs.
+    // Unavailable must come first: it makes WCL defer system state and replay
+    // awake and power-on with the next DriverAvailable. A reset on its own halts
+    // the scan manager until the user toggles WiFi.
+    if(_nativeResetRequested && !nativeEventsPending()){
+        if(!_nativeUnavailable){
+            AirportWCL::DriverAvailability gone{};gone.version=3;gone.available=0;gone.reason=0xe0821804;
+            if(post(AirportWCL::DriverAvailable,&gone,sizeof(gone)))_nativeUnavailable=true;
+        }
+        UInt32 reset=0;
+        if(_nativeUnavailable && post(AirportWCL::ResetInterface,&reset,sizeof(reset)))_nativeResetRequested=false;
+    }
 }
 
+bool Ath10kPCIDevice::nativeEventsPending() const {
+    return _nativeScanPending || _nativeJoinPending || _nativeAbortRequested || _nativeWasUp || _nativeLinkUpSent;
+}
+// Radio gate held. An undelivered event of the old firmware instance must not
+// be completed against the new one.
+void Ath10kPCIDevice::resetNativeForResume() {
+    discardNativeSecurity();
+    _nativeResetRequested=false;
+    _nativeScanPending=_nativeJoinPending=_nativeAbortRequested=false;
+    _nativeAssocSent=_nativeBeaconSent=_nativeJoinBSSSent=_nativeLinkUpSent=false;
+    _nativeWasUp=_nativeDeauthSent=_nativeJoinFailed=false;
+    _nativeScanResultIndex=_nativeScanResultsEmitted=0;_nativeScanStreamed=false;
+    _nativeBSSBytes=0;_nativeReportedBeacon=0;_nativeMACSubmitted=false;
+    AthSecurity::wipe(&_nativeJoin,sizeof(_nativeJoin));
+    bzero(_nativeLastBSSID,sizeof(_nativeLastBSSID));
+    if(_nativeSecurity){_nativeSecurity->reset();_nativeSecurity->cachedGeneration=~0u;}
+}
+// Radio gate held. Same announcement as at boot: WCL reloads capabilities and
+// channels, then airportd evaluates auto-join on the interface it already owns.
+void Ath10kPCIDevice::announceNativeResume() {
+    _nativeReadyPublished=_nativeReadyResetSent=_nativeReadyRepeat=false;
+    _nativeReadyRequested=true;_networkEnabled=true;
+    requestNativeService();
+}
 // Runs under the network workloop gate; no radio commands run concurrently.
 const char *Ath10kPCIDevice::serviceNativeMAC(UInt64 now) {
     if(!_nativeMACActive)return nullptr;

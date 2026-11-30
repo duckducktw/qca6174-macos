@@ -39,6 +39,13 @@ public:
     void prepareNativeInterfaceTermination(Ath10kNativeInterface *);
     static IOReturn nativeInterfaceStopAction(OSObject *,void *,void *,void *,void *);
     void discardNativeSecurity();
+    bool nativeEventsPending() const;
+    void resetNativeForResume();
+    void announceNativeResume();
+    bool _nativeResetRequested=false;
+    bool _nativeUnavailable=false; // WCL defers until DriverAvailable is posted
+    bool _nativeSkipSweep=false;   // resumed firmware needs no boot scan
+    IOReturn nativePowerGet(void *) const;
     const char *serviceNativeSAE(UInt64);
     UInt32 buildNativeSAEAssociation(UInt8 *,UInt32);
     bool nativeStageManagementKey(const AthSecurity::IGTKCMAC128 &);

@@ -812,6 +812,35 @@ void Ath10kPCIDevice::drainControlWorkers()
 #endif
 }
 
+void Ath10kPCIDevice::releaseHardwareBuffers()
+{
+    _ceDiagBounce.release();
+    _bmiRequestBuffer.release();
+    _bmiResponseBuffer.release();
+    _htcReadyBuffer.release();
+    _htcControlBuffer.release();
+    _wmiRxBuffer.release();
+    _wmiTxBuffer.release();
+    for(auto &memory:_wmiHostMemory)memory.release();
+    for(auto &buffer:_httRecycled)buffer.release();
+    _httTxBuffer.release();_httRxIndex.release();_httRxRing.release();_httRxPool.release();
+    _connectionCommand.release();_packetBuffer.release();_packetCommand.release();_packetFragments.release();
+    for(auto &buffers:_dataBuffers){buffers.payload.release();buffers.command.release();buffers.fragments.release();}
+    _dmaTestBuffer.release();
+    releaseCERings();
+    releaseDeviceDMAMapper();
+}
+
+const UInt8 *Ath10kPCIDevice::radioMAC() const
+{
+#ifdef ATH10K_NATIVE
+    // The firmware vdev must match the BSD address, which may be a private one
+    // that outlives the firmware instance it was first applied to.
+    if(_nativeMACValid)return _nativeMACCurrent;
+#endif
+    return _wmiInit.mac;
+}
+
 void Ath10kPCIDevice::stop(IOService *provider)
 {
     drainControlWorkers();
@@ -854,21 +883,7 @@ void Ath10kPCIDevice::stop(IOService *provider)
     }
     restorePCIeBringupParity();
     if (releaseDMA) {
-        _ceDiagBounce.release();
-        _bmiRequestBuffer.release();
-        _bmiResponseBuffer.release();
-        _htcReadyBuffer.release();
-        _htcControlBuffer.release();
-        _wmiRxBuffer.release();
-        _wmiTxBuffer.release();
-        for(auto &memory:_wmiHostMemory)memory.release();
-        for(auto &buffer:_httRecycled)buffer.release();
-        _httTxBuffer.release();_httRxIndex.release();_httRxRing.release();_httRxPool.release();
-        _connectionCommand.release();_packetBuffer.release();_packetCommand.release();_packetFragments.release();
-        for(auto &buffers:_dataBuffers){buffers.payload.release();buffers.command.release();buffers.fragments.release();}
-        _dmaTestBuffer.release();
-        releaseCERings();
-        releaseDeviceDMAMapper();
+        releaseHardwareBuffers();
     }
     _regs.detach();
     unmapBAR0();
@@ -920,21 +935,7 @@ void Ath10kPCIDevice::free()
     const bool releaseDMA = stopDMAForRelease();
     restorePCIeBringupParity();
     if (releaseDMA) {
-        _ceDiagBounce.release();
-        _bmiRequestBuffer.release();
-        _bmiResponseBuffer.release();
-        _htcReadyBuffer.release();
-        _htcControlBuffer.release();
-        _wmiRxBuffer.release();
-        _wmiTxBuffer.release();
-        for(auto &memory:_wmiHostMemory)memory.release();
-        for(auto &buffer:_httRecycled)buffer.release();
-        _httTxBuffer.release();_httRxIndex.release();_httRxRing.release();_httRxPool.release();
-        _connectionCommand.release();_packetBuffer.release();_packetCommand.release();_packetFragments.release();
-        for(auto &buffers:_dataBuffers){buffers.payload.release();buffers.command.release();buffers.fragments.release();}
-        _dmaTestBuffer.release();
-        releaseCERings();
-        releaseDeviceDMAMapper();
+        releaseHardwareBuffers();
     }
     _regs.detach();
     unmapBAR0();
@@ -2843,7 +2844,7 @@ const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
         if(ce==3 && _wmi.credits.outstanding)return "rx-setup-credit-outstanding";
         auto *frame=static_cast<UInt8 *>(buffer.virtualAddress());
         const UInt32 bytes=Ath10k::buildRxSetup(frame,static_cast<UInt32>(buffer.length()),s.stage,
-            _htcWMIControl.endpoint,_htcHTTData.endpoint,_wmiInit.mac,
+            _htcWMIControl.endpoint,_htcHTTData.endpoint,radioMAC(),
             _httRxIndex.dmaAddress(),_httRxRing.dmaAddress());
         if(!Ath10k::dmaSpan32(buffer.dmaAddress(),bytes))return "rx-setup-tx-address";
         if(!bytes || (bytes-8)>(ce==3?_htcWMIControl.maxMessageSize:_htcHTTData.maxMessageSize))return "rx-setup-build";
@@ -3106,7 +3107,7 @@ const char *Ath10kPCIDevice::serviceWMIVdevCreate(UInt64 nowMs)
             snap.srcWriteIndex!=_rxSetup.wmiNext || !_ceSrcRings[3].syncFromDevice()) return state.status;
         state.status="vdev-create-build";
         if (!Ath10k::buildWMIVdevCreate(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),
-            static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,_wmiInit.mac)) return state.status;
+            static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,radioMAC())) return state.status;
         state.txSlot=snap.srcWriteIndex;state.txNext=Ath10k::ceRingNext(state.txSlot,entries);
         auto *ring=static_cast<Ath10k::CEDescriptor32 *>(_ceSrcRings[3].virtualAddress());
         auto *desc=&ring[state.txSlot];bzero(desc,sizeof(*desc));
@@ -3291,6 +3292,14 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
     // CSA may arrive after native scan admission. Cancel before acquiring
     // firmware ownership; an already submitted scan follows STOP_SCAN below.
     if(_connection.csa.phase!=Ath10k::ChannelSwitchPhase::Idle || _connection.pmfTXPending)state.cancelRequested=true;
+#ifdef ATH10K_NATIVE
+    // The boot-time sweep has no requester after wake; it would only make
+    // airportd's first auto-join scans fail as busy for several seconds.
+    if(_nativeSkipSweep && !state.attempted && !_nativeScanPending){
+        _nativeSkipSweep=false;state.completed=true;state.terminal=true;
+        state.status="scan-skipped-after-resume";return nullptr;
+    }
+#endif
     // An accepted request cancelled before submission owns no DMA or firmware
     // scan. Finish it locally instead of starting a scan merely to stop it.
     if(!state.attempted && state.cancelRequested){

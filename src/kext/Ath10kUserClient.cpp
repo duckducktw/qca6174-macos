@@ -91,23 +91,25 @@ IOReturn Ath10kPCIDevice::controlRequest(IOUserClient *client,const AthControl::
  if(!_wmiWorkLoop || isInactive())return kIOReturnNotReady;
  // Keep this object alive if termination detaches its clients immediately.
  retain();
- IOReturn result=_wmiWorkLoop->runAction(controlAction,this,client,const_cast<AthControl::Request *>(r),o);
+ IOReturn result=getWorkLoop()->runAction(controlAction,this,client,const_cast<AthControl::Request *>(r),o);
  if(result==kIOReturnSuccess && r->operation==AthControl::Restart){
   if(!terminate(kIOServiceRequired)){_reprobeRequested=false;result=kIOReturnNotReady;}
  }
  release();return result;
 }
 void Ath10kPCIDevice::closeControl(IOUserClient *client){
- if(_wmiWorkLoop)_wmiWorkLoop->runAction(controlAction,this,client,nullptr,nullptr);
+ if(_wmiWorkLoop)getWorkLoop()->runAction(controlAction,this,client,nullptr,nullptr);
 }
 IOReturn Ath10kPCIDevice::controlAction(OSObject *owner,void *who,void *input,void *output,void *){
  auto *self=OSDynamicCast(Ath10kPCIDevice,owner);if(!self)return kIOReturnBadArgument;
  auto &s=self->_connection;using namespace AthControl;
  if(!input){if(self->_controlOwner==who){self->_controlOwner=nullptr;
+   if(self->_resuming)return kIOReturnSuccess;
    if(!self->_wmiScan.completed)self->_wmiScan.cancelRequested=true;
    uint64_t t=0,n=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&n);
    if(Ath10k::requestDisconnect(s,n/1000000u)){s.diagnostics.cancelOrigin=s.diagnostics.lastCancelOrigin="client-close";self->networkLink(false);self->publishConnection();}
    else if(self->_wmiLive.active && s.stage!=Ath10k::LinkStage::Disabled){s.diagnostics.cancelOrigin="client-close";s.cancelRequested=true;s.portAuthorized=false;self->networkLink(false);self->publishConnection();}}return kIOReturnSuccess;}
+ if(self->_resuming)return kIOReturnNotReady;
  const auto &r=*static_cast<const Request *>(input);auto &o=*static_cast<Response *>(output);
  if(r.version!=AthControl::version || r.length>512 || r.operation>RadioOptions)return kIOReturnBadArgument;
  bzero(&o,sizeof(o));o.version=AthControl::version;o.stage=static_cast<UInt32>(s.stage);o.phase=s.securityPhase;
