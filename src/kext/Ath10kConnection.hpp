@@ -326,7 +326,8 @@ inline bool supportedLegacyRate(UInt8 value,bool five) {
         r==12 || r==18 || r==24 || r==36 || r==48 || r==72 || r==96 || r==108;
 }
 // QCA6174 local capabilities. Firmware performs PHY/CCMP processing; host
-// supports up to 2SS/80MHz and advertises neither STBC nor beamforming.
+// supports up to 2SS/80MHz without beamforming. LDPC and STBC follow the
+// firmware capability words, as in Linux ath10k_get_ht_cap/create_vht_cap.
 #ifndef ATH10K_HT_VHT
 #define ATH10K_HT_VHT 1
 #endif
@@ -342,10 +343,16 @@ static_assert(ATH10K_MAX_NSS>=1 && ATH10K_MAX_NSS<=2,"QCA6174 supports at most 2
 inline UInt16 localHTCapability(UInt32 firmwareHT){
     UInt16 cap=12|(ATH10K_MAX_WIDTH>=40?2:0); // Disabled SMPS, host width ceiling.
     if(firmwareHT&2)cap|=0x20;
+    if(firmwareHT&0x40)cap|=1;                              // RX LDPC
+    if(ATH10K_MAX_NSS>=2 && (firmwareHT&8))cap|=0x80;       // TX STBC
+    cap|=static_cast<UInt16>(((firmwareHT>>4)&1u)<<8);      // RX STBC, one stream
     if(ATH10K_MAX_WIDTH>=40 && (firmwareHT&0x800))cap|=0x40;
     return cap;
 }
-inline UInt32 localVHTCapability(UInt32 firmwareVHT){return (3u<<23)|(firmwareVHT&(1u<<5));}
+inline UInt32 localVHTCapability(UInt32 firmwareVHT){
+    // SGI80, RX LDPC, TX STBC and one-stream RX STBC.
+    return (3u<<23)|(firmwareVHT&((1u<<4)|(1u<<5)|(1u<<8)|(ATH10K_MAX_NSS>=2?1u<<7:0)));
+}
 inline UInt16 localVHTMCSMap(UInt8 streams){
     UInt16 map=0xffff;
     if(!streams || streams>ATH10K_MAX_NSS)return map;
@@ -445,7 +452,7 @@ inline void negotiateHighThroughput(Config &s){
     s.localHT=localHTCapability(s.firmwareHT);
     // SGI is used only when both sides support the selected width.
     s.shortGI=(apHT&s.localHT&(s.width>=40?0x40:0x20))!=0;
-    s.peerHT=static_cast<UInt16>(apHT & ~(0x0100u|0x0300u|1u));
+    s.peerHT=static_cast<UInt16>(apHT & ~((s.localHT&1)?0u:1u) & ~((s.localHT&0x80)?0u:0x0300u) & ~((s.localHT&0x0100)?0u:0x80u));
     s.phyReason="ht-common-capabilities";
     if(s.operatingChannel<=14)return;
     s.phyReason="ap-missing-vht-capability";if(!a.vhtPresent)return;
@@ -490,9 +497,9 @@ inline void negotiateHighThroughput(Config &s){
     s.width=vhtWidth;s.centerChannel=vhtCenter;
     s.vhtMap=commonMap;s.vhtEnabled=true;s.nss=1;
     for(UInt32 n=0;n<streams;++n)if(((commonMap>>(2*n))&3)!=3)s.nss=static_cast<UInt8>(n+1);
-    // Bound RX MPDU to 3895 and A-MPDU to 64KiB. No beamforming/STBC claims.
+    // Bound RX MPDU to 3895 and A-MPDU to 64KiB. No beamforming claims.
     s.localVHT=localVHTCapability(s.firmwareVHT);
-    s.peerVHT=connLE32(a.vht)&~((1u<<4)|(1u<<7)|(7u<<8)|(0xfffu<<11));
+    s.peerVHT=connLE32(a.vht)&~((s.localVHT&(1u<<4)?0u:1u<<4)|(s.localVHT&(1u<<8)?0u:1u<<7)|(s.localVHT&(1u<<7)?0u:7u<<8)|(0xfffu<<11));
     if(s.width==80)s.shortGI=(s.localVHT&connLE32(a.vht)&(1u<<5))!=0;
     s.phyReason="vht-common-capabilities";
 }
@@ -759,6 +766,13 @@ inline UInt32 buildConnectionWMI(UInt8 *f,UInt32 capacity,UInt8 endpoint,const C
         if(s.htEnabled){const UInt8 smps=s.peerSMPS!=255?s.peerSMPS:
                 ((htcReadLE16(s.ap.ht)&12)==0?1:((htcReadLE16(s.ap.ht)&12)==4?2:0));
             if(smps==1)flags|=0x40000;else if(smps==2)flags|=0x20000;else flags|=0x200000;}
+        // LDPC/STBC flags and rate capabilities follow ath10k_peer_assoc_h_ht.
+        UInt32 stbcRates=0;
+        if(s.htEnabled){
+            if(s.peerHT&1)flags|=0x10000;
+            if(s.peerHT&0x80){flags|=0x8000;stbcRates|=0x20;}
+            if(s.peerHT&0x0300){flags|=0x8000;stbcRates|=((s.peerHT>>8)&3u)<<6;}
+        }
         htcWriteLE32(p+12,1);htcWriteLE32(p+16,s.aid);htcWriteLE32(p+20,flags);
         htcWriteLE32(p+24,s.ap.capabilities);htcWriteLE32(p+28,1);
         htcWriteLE32(p+48,r.nss);htcWriteLE32(p+56,peerPhyMode(s,r.width));
@@ -776,7 +790,7 @@ inline UInt32 buildConnectionWMI(UInt8 *f,UInt32 capacity,UInt8 endpoint,const C
                 htcWriteLE32(p+52,s.peerVHT);}
             htcWriteLE32(p+36,(1u<<(13+exponent))-1);
             const UInt8 density[8]={0,1,1,1,2,4,8,16};htcWriteLE32(p+40,density[(s.ap.ht[2]>>2)&7]);
-            htcWriteLE32(p+44,8|(r.width>=40?2:0)|(r.shortGI?4:0)|(r.nss>=2?1:0));htcWriteLE32(p+72,r.count);
+            htcWriteLE32(p+44,8|(r.width>=40?2:0)|(r.shortGI?4:0)|(r.nss>=2?1:0)|stbcRates);htcWriteLE32(p+72,r.count);
         }
         htcWriteLE32(p+68,s.ap.rateCount);
         connTLV(f+92,17,static_cast<UInt16>(rates));
