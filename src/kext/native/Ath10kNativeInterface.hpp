@@ -26,6 +26,10 @@ public:
     bool prepareRegistrationInfo(const IOSkywalkEthernetInterface::RegistrationInfo &);
     void detachRegistrationLoan();
     void stop(IOService *) override;
+    void stopBase(IOService *);
+    static IOReturn stopBaseAction(OSObject *,void *,void *,void *,void *);
+    static IOReturn stopBaseDone(OSObject *,void *,void *,void *,void *);
+    static void stopBaseThread(thread_call_param_t,thread_call_param_t);
     void free() override;
     IOReturn deregisterLogicalLink() override;
     IOWorkLoop *getWorkLoop() const override;

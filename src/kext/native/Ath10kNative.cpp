@@ -440,7 +440,66 @@ void Ath10kNativeInterface::detachRegistrationLoan() {
 void Ath10kNativeInterface::stop(IOService *provider) {
     if(controller)controller->nativeInterfaceWillStop(this);
     detachRegistrationLoan();
-    if(_baseStarted){_baseStarted=false;IO80211InfraProtocol::stop(provider);}
+    if(_baseStarted){_baseStarted=false;stopBase(provider);}
+}
+// IO80211SkywalkInterface::stop -> IO80211Glue::stop sleeps on the controller's
+// IO80211CommandGate, and panics ("invalid commandSleep while not holding the
+// gate") unless the caller owns the IO80211WorkQueue gate. Apple's controllers
+// return that queue from getWorkLoop(), so IOService::actionStop already holds
+// it; ours returns the separate radio/BSD loop. The established order is
+// queue -> loop, so never take the queue while holding the loop: hand the stop
+// to a worker and sleep, which releases the loop until the worker finishes.
+struct Ath10kNativeStopJob {
+    Ath10kNativeInterface *interface;
+    IOService *provider;
+    IOWorkLoop *loop;
+    IOWorkLoop *queue;
+    IOCommandGate *gate; // On loop: sleeps/wakes with the loop's own gate.
+    bool done;
+};
+IOReturn Ath10kNativeInterface::stopBaseAction(OSObject *owner,void *provider,void *,void *,void *) {
+    auto self=static_cast<Ath10kNativeInterface *>(owner);
+    self->IO80211InfraProtocol::stop(static_cast<IOService *>(provider));
+    return kIOReturnSuccess;
+}
+IOReturn Ath10kNativeInterface::stopBaseDone(OSObject *,void *argument,void *,void *,void *) {
+    auto job=static_cast<Ath10kNativeStopJob *>(argument);
+    // The waiter owns the job and can resume only after this gate is released.
+    job->done=true;job->gate->commandWakeup(&job->done,false);
+    return kIOReturnSuccess;
+}
+void Ath10kNativeInterface::stopBaseThread(thread_call_param_t context,thread_call_param_t) {
+    auto job=static_cast<Ath10kNativeStopJob *>(context);
+    auto loop=job->loop; // Retained by the waiter; the job may end inside Done.
+    loop->retain();
+    job->queue->runAction(stopBaseAction,job->interface,job->provider);
+    loop->runAction(stopBaseDone,job->interface,job);
+    loop->release();
+}
+void Ath10kNativeInterface::stopBase(IOService *provider) {
+    IOWorkLoop *queue=controller?controller->getWorkQueue():nullptr;
+    IOWorkLoop *loop=controller?controller->getWorkLoop():nullptr;
+    if(!queue || queue->inGate()){IO80211InfraProtocol::stop(provider);return;}
+    queue->retain();
+    if(!loop || !loop->inGate()){
+        queue->runAction(stopBaseAction,this,provider);
+        queue->release();return;
+    }
+    loop->retain();
+    auto gate=IOCommandGate::commandGate(this);
+    const bool attached=gate && loop->addEventSource(gate)==kIOReturnSuccess;
+    Ath10kNativeStopJob job{this,provider,loop,queue,gate,false};
+    auto call=attached?thread_call_allocate_with_options(stopBaseThread,&job,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE):nullptr;
+    if(call){
+        setProperty("Ath10kNativeTerminationPhase","base-stop-waiting");
+        thread_call_enter(call);
+        while(!job.done)gate->commandSleep(&job.done,THREAD_UNINT);
+        thread_call_free(call);
+        setProperty("Ath10kNativeTerminationPhase","base-stopped");
+    }else queue->runAction(stopBaseAction,this,provider); // Allocation failure only.
+    if(attached)loop->removeEventSource(gate);
+    OSSafeReleaseNULL(gate);
+    loop->release();queue->release();
 }
 void Ath10kNativeInterface::free() {
     // Includes partial initialization and a release without a preceding stop.
