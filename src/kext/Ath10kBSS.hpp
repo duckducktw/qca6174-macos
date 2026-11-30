@@ -107,7 +107,9 @@ inline void recordWMIBSS(WMIBSSCache &cache, const UInt8 *f, UInt32 bytes,
         } else if(id==1 || id==50){
             if(!len || (id==1 && len>8) || len>32u-candidate.rateCount)candidate.ratesValid=false;
             else for(UInt32 i=0;i<len;++i)candidate.rates[candidate.rateCount++]=f[p+i];
-        } else if(id==3){
+        } else if(id==3 && channel<=14){
+            // Some 5 GHz APs also send this 2.4 GHz element, with their own
+            // channel number. HT Operation names the primary channel there.
             if(haveDS || len!=1 || !f[p] || f[p]>14){rejectBSS(cache,BSSDS);return;}
             haveDS=true;dsChannel=f[p];
         } else if(id==61){ // IEEE 802.11 HT Operation: primary channel + 21 bytes.

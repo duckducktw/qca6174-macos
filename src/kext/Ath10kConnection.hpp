@@ -1069,7 +1069,7 @@ inline bool channelSwitchIEs(ConnectionState &s,const UInt8 *ies,UInt32 bytes,bo
                 if(len!=3 || v[0]>3 || (wideSeen && (wide!=v[0] || center!=v[1] || wideSecond!=v[2])))return false;
                 wideSeen=true;wide=v[0];center=v[1];wideSecond=v[2];
             }else if(id==196 && nested)return false;
-            else if(id==3){if(nested || len!=1 || dsSeen || (htSeen && advertised!=v[0]))return false;dsSeen=true;advertised=v[0];}
+            else if(id==3 && rxChannel<=14){if(nested || len!=1 || dsSeen || (htSeen && advertised!=v[0]))return false;dsSeen=true;advertised=v[0];}
             else if(id==61){if(nested || len!=22 || htSeen || (dsSeen && advertised!=v[0]))return false;htSeen=true;htOperation=v;advertised=v[0];htOffset=(v[1]&4)?(v[1]&3):0;if(htOffset==2)return false;}
             else if(id==192){if(nested || len!=5 || vhtOperationSeen)return false;vhtOperationSeen=true;vhtWidth=v[0];vhtCenter=v[1];vhtSecond=v[2];}
         }
