@@ -219,10 +219,10 @@ static IOReturn nativeVersion(apple80211_version_data *data,const char *value) {
     data->string_len=strlcpy(data->string,value,sizeof(data->string));return kIOReturnSuccess;
 }
 IOReturn Ath10kPCIDevice::getDRIVER_VERSION(IO80211SkywalkInterface *,apple80211_version_data *data) {
-    return nativeVersion(data,"Ath10kMac Sequoia WCL experimental");
+    return nativeVersion(data,"Ath10kMac WCL experimental");
 }
 IOReturn Ath10kPCIDevice::getHARDWARE_VERSION(IO80211SkywalkInterface *,apple80211_version_data *data) {
-    return nativeVersion(data,_deviceId==0x3e?"Qualcomm Atheros QCA6174 Lite-On 11ad:0807":"Qualcomm Atheros QCA9377 Lunnen 1a3b:2b51");
+    return nativeVersion(data,_subsystemVendorId==0x1043?"Qualcomm Atheros QCA6174 ASUS 1043:86cd":_deviceId==0x3e?"Qualcomm Atheros QCA6174 Lite-On 11ad:0807":"Qualcomm Atheros QCA9377 Lunnen 1a3b:2b51");
 }
 IOReturn Ath10kPCIDevice::getCARD_CAPABILITIES(IO80211SkywalkInterface *,apple80211_capability_data *data) {
     if(!data)return kIOReturnBadArgument;bzero(data,sizeof(*data));data->version=APPLE80211_VERSION;
@@ -424,7 +424,8 @@ bool Ath10kNativeInterface::prepareRegistrationInfo(const IOSkywalkEthernetInter
     if(copyRegistrationInfo(&registration)!=kIOReturnSuccess)return false;
     auto *owned=mExpansionData2->fRegistrationInfo;
     if(!owned)return false;
-    static_assert(sizeof(IOSkywalkNetworkInterface::RegistrationInfo)==0x108,"network registration prefix");
+    // Both stock copyRegistrationInfo paths were checked: 0x108 prefix, 0x130 Ethernet.
+    static_assert(sizeof(IOSkywalkNetworkInterface::RegistrationInfo)>=0x108,"network registration prefix");
     static_assert(sizeof(IOSkywalkEthernetInterface::RegistrationInfo)==0x130,"Ethernet registration size");
     _registrationLoan=reinterpret_cast<IOSkywalkNetworkInterface::RegistrationInfo *>(owned);
     mExpansionData->fRegistrationInfo=_registrationLoan;
@@ -440,7 +441,66 @@ void Ath10kNativeInterface::detachRegistrationLoan() {
 void Ath10kNativeInterface::stop(IOService *provider) {
     if(controller)controller->nativeInterfaceWillStop(this);
     detachRegistrationLoan();
-    if(_baseStarted){_baseStarted=false;IO80211InfraProtocol::stop(provider);}
+    if(_baseStarted){_baseStarted=false;stopBase(provider);}
+}
+// IO80211SkywalkInterface::stop -> IO80211Glue::stop sleeps on the controller's
+// IO80211CommandGate, and panics ("invalid commandSleep while not holding the
+// gate") unless the caller owns the IO80211WorkQueue gate. Apple's controllers
+// return that queue from getWorkLoop(), so IOService::actionStop already holds
+// it; ours returns the separate radio/BSD loop. The established order is
+// queue -> loop, so never take the queue while holding the loop: hand the stop
+// to a worker and sleep, which releases the loop until the worker finishes.
+struct Ath10kNativeStopJob {
+    Ath10kNativeInterface *interface;
+    IOService *provider;
+    IOWorkLoop *loop;
+    IOWorkLoop *queue;
+    IOCommandGate *gate; // On loop: sleeps/wakes with the loop's own gate.
+    bool done;
+};
+IOReturn Ath10kNativeInterface::stopBaseAction(OSObject *owner,void *provider,void *,void *,void *) {
+    auto self=static_cast<Ath10kNativeInterface *>(owner);
+    self->IO80211InfraProtocol::stop(static_cast<IOService *>(provider));
+    return kIOReturnSuccess;
+}
+IOReturn Ath10kNativeInterface::stopBaseDone(OSObject *,void *argument,void *,void *,void *) {
+    auto job=static_cast<Ath10kNativeStopJob *>(argument);
+    // The waiter owns the job and can resume only after this gate is released.
+    job->done=true;job->gate->commandWakeup(&job->done,false);
+    return kIOReturnSuccess;
+}
+void Ath10kNativeInterface::stopBaseThread(thread_call_param_t context,thread_call_param_t) {
+    auto job=static_cast<Ath10kNativeStopJob *>(context);
+    auto loop=job->loop; // Retained by the waiter; the job may end inside Done.
+    loop->retain();
+    job->queue->runAction(stopBaseAction,job->interface,job->provider);
+    loop->runAction(stopBaseDone,job->interface,job);
+    loop->release();
+}
+void Ath10kNativeInterface::stopBase(IOService *provider) {
+    IOWorkLoop *queue=controller?controller->getWorkQueue():nullptr;
+    IOWorkLoop *loop=controller?controller->getWorkLoop():nullptr;
+    if(!queue || queue->inGate()){IO80211InfraProtocol::stop(provider);return;}
+    queue->retain();
+    if(!loop || !loop->inGate()){
+        queue->runAction(stopBaseAction,this,provider);
+        queue->release();return;
+    }
+    loop->retain();
+    auto gate=IOCommandGate::commandGate(this);
+    const bool attached=gate && loop->addEventSource(gate)==kIOReturnSuccess;
+    Ath10kNativeStopJob job{this,provider,loop,queue,gate,false};
+    auto call=attached?thread_call_allocate_with_options(stopBaseThread,&job,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE):nullptr;
+    if(call){
+        setProperty("Ath10kNativeTerminationPhase","base-stop-waiting");
+        thread_call_enter(call);
+        while(!job.done)gate->commandSleep(&job.done,THREAD_UNINT);
+        thread_call_free(call);
+        setProperty("Ath10kNativeTerminationPhase","base-stopped");
+    }else queue->runAction(stopBaseAction,this,provider); // Allocation failure only.
+    if(attached)loop->removeEventSource(gate);
+    OSSafeReleaseNULL(gate);
+    loop->release();queue->release();
 }
 void Ath10kNativeInterface::free() {
     // Includes partial initialization and a release without a preceding stop.
@@ -466,7 +526,12 @@ IOWorkLoop *Ath10kNativeInterface::getWorkLoop() const {
     return controller?controller->getWorkQueue():nullptr;
 }
 IOReturn Ath10kNativeInterface::perform(AthNativeOp op,void *data){return controller?controller->nativeRequest(op,data):kIOReturnNotAttached;}
+#ifdef ATH10K_TAHOE
+// AppleBCMWLANSkywalkInterface passes this same reference to setCurEtheraddr(ether_addr &).
+IOReturn Ath10kNativeInterface::setMacAddress(mloAddrArray &address) {
+#else
 IOReturn Ath10kNativeInterface::setMacAddress(ether_addr &address) {
+#endif
     return controller?controller->nativeRequest(AthNativeOp::MACSet,&address):kIOReturnNotAttached;
 }
 IONetworkInterface *Ath10kPCIDevice::createInterface() {
@@ -475,7 +540,7 @@ IONetworkInterface *Ath10kPCIDevice::createInterface() {
     OSSafeReleaseNULL(interface);return nullptr;
 }
 bool Ath10kPCIDevice::prepareNativeInterface() {
-    _nativeStopping=false;_nativeReadyRequested=_nativeAbortRequested=_nativeReadyResetSent=false;
+    _nativeStopping=false;_nativeReadyRequested=_nativeUnavailable=_nativeAbortRequested=_nativeReadyResetSent=_nativeReadyRepeat=_nativeReadyRepeated=false;
     _nativeAssocSent=_nativeBeaconSent=_nativeJoinBSSSent=_nativeLinkUpSent=false;
     _nativeWasUp=_nativeDeauthSent=_nativeJoinFailed=false;
     _nativeScanResultIndex=_nativeScanResultsEmitted=0;_nativeScanStreamed=false;_nativePostError=kIOReturnSuccess;
@@ -488,8 +553,9 @@ bool Ath10kPCIDevice::prepareNativeInterface() {
     bcopy(_wmiInit.mac,_nativeMACCurrent,6);_nativeMACValid=true;
     // Strict profile/OS guard; unrelated adapters must not enter the WCL path.
     const bool lunnen9377=_vendorId==0x168c && _deviceId==0x42 && _subsystemVendorId==0x1a3b && _subsystemId==0x2b51;
+    const bool asus6174=_vendorId==0x168c && _deviceId==0x3e && _subsystemVendorId==0x1043 && _subsystemId==0x86cd;
     const bool liteon6174=_vendorId==0x168c && _deviceId==0x3e && _subsystemVendorId==0x11ad && _subsystemId==0x0807;
-    if(!lunnen9377 && !liteon6174)return false;
+    if(!lunnen9377 && !liteon6174 && !asus6174)return false;
     _nativeGate=IOCommandGate::commandGate(this);
     if(!_nativeGate || getWorkLoop()->addEventSource(_nativeGate)!=kIOReturnSuccess)return false;
     // BSD preparation is a WCL operation and requires the IO80211 queue gate.
@@ -517,7 +583,11 @@ bool Ath10kPCIDevice::prepareNativeInterface() {
     _nativeInterface->_baseStarted=true;
     _nativeStarted=true;_networkEnabled=true;
     _networkInterface->registerService();
+#ifdef ATH10K_TAHOE
+    setProperty("Ath10kNativeABI","Tahoe-26-WCL-experimental");
+#else
     setProperty("Ath10kNativeABI","Sequoia-15.2-WCL-experimental");
+#endif
     return true;
 }
 // Called synchronously after complete WMI validation under the radio gate.
@@ -935,7 +1005,7 @@ void Ath10kPCIDevice::releaseNativeInterface() {
         if(stillAttached)_nativeInterface->detach(this);
         OSSafeReleaseNULL(_nativeInterface);
     }
-    _nativeStarted=_nativeAttached=_nativeControllerAttached=_nativeReadyPublished=false;
+    _nativeStarted=_nativeAttached=_nativeControllerAttached=_nativeReadyPublished=_nativeReadyRepeat=_nativeReadyRepeated=false;
     if(_nativeServiceLock){IOLockFree(_nativeServiceLock);_nativeServiceLock=nullptr;}
     if(_nativeSecurity){delete _nativeSecurity;_nativeSecurity=nullptr;}
     AthSecurity::wipe(&_nativeJoin,sizeof(_nativeJoin));
@@ -950,7 +1020,11 @@ IOReturn Ath10kPCIDevice::nativeRequest(AthNativeOp op,void *data) {
     const bool joinRequest=op==AthNativeOp::setWCL_ASSOCIATE;
     if(joinRequest)setProperty("Ath10kNativeJoinDispatchSeen",true);
     if(scan)setProperty("Ath10kNativeScanDispatchSeen",true);
-    if(!_nativeGate || _nativeStopping || powerIOBlocked() || !_wmiLive.active){
+    // airportd reads the power setting while waking; an error there means "off"
+    // and cancels auto-join. The setting itself does not need the radio.
+    if(op==AthNativeOp::PowerGet && data && _nativeGate && !_nativeStopping && _nativeStarted &&
+       (_resuming || powerIOBlocked() || !_wmiLive.active))return nativePowerGet(data);
+    if(!_nativeGate || _nativeStopping || _resuming || powerIOBlocked() || !_wmiLive.active){
         if(scan)setProperty("Ath10kNativeScanReturn",UInt64(kIOReturnNotReady),32);
         return kIOReturnNotReady;
     }
@@ -959,6 +1033,11 @@ IOReturn Ath10kPCIDevice::nativeRequest(AthNativeOp op,void *data) {
     if(joinRequest)setProperty("Ath10kNativeJoinReturn",UInt64(result),32);
     if(op==AthNativeOp::MACSet)setProperty("Ath10kNativeMACReturn",UInt64(result),32);
     return result;
+}
+IOReturn Ath10kPCIDevice::nativePowerGet(void *data) const {
+    auto d=static_cast<apple80211_power_data *>(data);
+    bzero(d,sizeof(*d));d->version=1;d->num_radios=1;d->power_state[0]=_nativeRadioOn?1:0;
+    return kIOReturnSuccess;
 }
 IOReturn Ath10kPCIDevice::nativeAction(OSObject *target,void *op,void *data,void *,void *) {
     auto self=OSDynamicCast(Ath10kPCIDevice,target);
@@ -983,7 +1062,7 @@ IOReturn Ath10kPCIDevice::nativeCurrentAPInfo(AthNativeOp op,void *data) {
         input.htRates=s.htRates;input.htRateCount=s.htEnabled?s.htRateCount:0;
         input.vhtMap=s.vhtEnabled?s.vhtTxMap:0xffff;
         if(s.secure){input.rsn=s.ap.rsn;input.rsnLength=s.ap.rsnLength;}
-        return nativeExtendedBSS(input,data,0x1e0)?kIOReturnSuccess:kIOReturnBadArgument;}
+        return nativeExtendedBSS(input,data,kNativeExtendedBSSBytes)?kIOReturnSuccess:kIOReturnBadArgument;}
     default:return kIOReturnUnsupported;
     }
 }
@@ -996,14 +1075,23 @@ IOReturn Ath10kPCIDevice::nativeLinkStateUpdate(void *data) {
         // its AP/link after cancel or teardown; key replacement is still associated.
         if(!Ath10k::connectionAssociated(_connection))return kIOReturnNotReady;
         if(!Ath10k::sameMAC(bytes,_connection.bssid))return kIOReturnBadArgument;
+#ifdef ATH10K_TAHOE
+        // Stock Tahoe handler owns the +0xc reason and +0x10 debounce fields.
+        return static_cast<IO80211InfraInterface *>(_nativeInterface)->IO80211InfraInterface::setWCL_LINK_STATE_UPDATE(static_cast<apple80211_wcl_update_link_state *>(data));
+#else
         if(bytes[8])_nativeInterface->setCurrentApAddress(reinterpret_cast<ether_addr *>(data));
         if(bytes[7])_nativeInterface->setLinkState(kIO80211NetworkLinkUp,0,false,0);
+#endif
     }else{
+#ifdef ATH10K_TAHOE
+        return static_cast<IO80211InfraInterface *>(_nativeInterface)->IO80211InfraInterface::setWCL_LINK_STATE_UPDATE(static_cast<apple80211_wcl_update_link_state *>(data));
+#else
         // WCL deliberately sends an all-zero BSSID for down. Keep this
         // idempotent during/after teardown and preserve its debounce interval.
         _nativeInterface->setCurrentApAddress(nullptr);
         UInt32 debounce=AirportWCL::read32(bytes+12);
         _nativeInterface->setLinkState(kIO80211NetworkLinkDown,0,debounce!=0,debounce);
+#endif
     }
     return kIOReturnSuccess;
 }
@@ -1073,8 +1161,8 @@ IOReturn Ath10kPCIDevice::nativeRequestGated(AthNativeOp op,void *data) {
     auto &s=_connection;using N=AthNativeOp;
     if(!data && op!=N::setCLEAR_PMKSA_CACHE && op!=N::setWCL_SCAN_ABORT &&
        op!=N::setWCL_JOIN_ABORT && op!=N::setWCL_LEAVE_NETWORK && op!=N::setWCL_LINK_UP_DONE &&
-       op!=N::NativeReady)return kIOReturnBadArgument;
-    if((_nativeMACActive || _nativeMACWaiting) && op!=N::MACSet && op!=N::PowerGet && op!=N::getHW_ADDR)return kIOReturnBusy;
+       op!=N::NativeReady && op!=N::InfraEnumerated)return kIOReturnBadArgument;
+    if((_nativeMACActive || _nativeMACWaiting) && op!=N::MACSet && op!=N::PowerGet && op!=N::getHW_ADDR && op!=N::InfraEnumerated)return kIOReturnBusy;
     switch(op){
     case N::getHT_CAPABILITY:case N::getVHT_CAPABILITY:return nativePHYCapabilities(op,data);
     case N::MACSet:{
@@ -1110,7 +1198,14 @@ IOReturn Ath10kPCIDevice::nativeRequestGated(AthNativeOp op,void *data) {
         if(!_nativeStarted || !_nativeInterface || !_networkInterface)return kIOReturnNotReady;
         if(_nativeReadyPublished)return kIOReturnSuccess;
         _nativeReadyRequested=true;requestNativeService();return kIOReturnSuccess;}
-    case N::PowerGet:{auto d=static_cast<apple80211_power_data *>(data);bzero(d,sizeof(*d));d->version=1;d->num_radios=1;d->power_state[0]=_nativeRadioOn?1:0;return kIOReturnSuccess;}
+    case N::InfraEnumerated:
+        // airportd sends this once it has registered an interface that appeared
+        // after its launch. Such an interface counts as unavailable, and so is
+        // excluded from auto-join, until airportd itself sees DRIVER_AVAILABLE.
+        // The boot-time event usually predates its registration: repeat it once.
+        if(!_nativeReadyRepeated){_nativeReadyRepeat=true;requestNativeService();}
+        return kIOReturnSuccess;
+    case N::PowerGet:return nativePowerGet(data);
     case N::PowerSet:{auto d=static_cast<apple80211_power_data *>(data);if(d->num_radios!=1 || d->power_state[0]>1)return kIOReturnBadArgument;
         _nativeRadioOn=d->power_state[0];if(!_nativeRadioOn){_wmiScan.cancelRequested=true;s.cancelRequested=true;s.portAuthorized=false;discardNativeSecurity();networkLink(false);}
         return kIOReturnSuccess;}
@@ -1288,8 +1383,8 @@ IOReturn Ath10kPCIDevice::nativeServiceRadioAction(OSObject *owner,void *,void *
     // The sleep caller raises the atomic block before it can acquire radio.
     // Do not progress crypto or publish join success in that handoff window.
     // Once radio quiescence completes, inactive-runtime terminal events still run.
-    if(self->powerIOBlocked() && self->_wmiLive.active)return kIOReturnNotReady;
-    if(self->_nativeStopping || (!self->_wmiLive.active && !self->_nativeWasUp && !self->_nativeJoinPending && !self->_nativeScanPending && !self->_nativeLinkUpSent && !self->_nativeAbortRequested))return kIOReturnNotReady;
+    if(self->_resuming || (self->powerIOBlocked() && self->_wmiLive.active))return kIOReturnNotReady;
+    if(self->_nativeStopping || (!self->_wmiLive.active && !self->_nativeWasUp && !self->_nativeJoinPending && !self->_nativeScanPending && !self->_nativeLinkUpSent && !self->_nativeAbortRequested && !self->_nativeResetRequested))return kIOReturnNotReady;
     self->serviceNative(Ath10k::uptimeNS()/1000000u);
     if(self->_nativePostError!=kIOReturnSuccess){
         self->_nativeServicePending=true;return kIOReturnNoMemory;
@@ -1385,7 +1480,9 @@ void Ath10kPCIDevice::serviceNativeNotifications(UInt64 now) {
         }
         return false;
     };
-    if(_nativeReadyRequested && !_nativeReadyPublished && _wmiLive.active){
+    // After wake, airportd scans within milliseconds of DriverAvailable.
+    if(_nativeReadyRequested && !_nativeReadyPublished && _wmiLive.active &&
+       (!_nativeUnavailable || (_wmiScan.completed && !_wmi.credits.outstanding))){
         if(!_nativeReadyResetSent){
             UInt32 reset=1;
             if(post(AirportWCL::ResetInterface,&reset,sizeof(reset)))_nativeReadyResetSent=true;
@@ -1393,7 +1490,18 @@ void Ath10kPCIDevice::serviceNativeNotifications(UInt64 now) {
         if(_nativeReadyResetSent){
             AirportWCL::DriverAvailability ready{};ready.version=3;ready.available=1;ready.reason=0xe0821803;
             if(post(AirportWCL::DriverAvailable,&ready,sizeof(ready))){
-                _nativeReadyPublished=true;_nativeReadyRequested=false;
+                _nativeReadyPublished=true;_nativeReadyRequested=false;_nativeUnavailable=false;
+            }
+        }
+    }
+    if(_nativeReadyRepeat && _nativeReadyPublished && _wmiLive.active){
+        // A connected interface is already known to be available.
+        if(_nativeWasUp)_nativeReadyRepeat=false;
+        else{
+            AirportWCL::DriverAvailability ready{};ready.version=3;ready.available=1;ready.reason=0xe0821803;
+            if(post(AirportWCL::DriverAvailable,&ready,sizeof(ready))){
+                _nativeReadyRepeat=false;_nativeReadyRepeated=true;
+                setProperty("Ath10kNativeReadyRepeated",true);
             }
         }
     }
@@ -1481,7 +1589,17 @@ void Ath10kPCIDevice::serviceNativeNotifications(UInt64 now) {
     }
     if(up && s.signalDbm!=INT32_MIN && s.beaconFrameSerial!=_nativeReportedBeacon &&
        UInt32(s.beaconFrameSerial-_nativeReportedBeacon)>=8){
-        AirportWCL::SequoiaLqmUpdate update{};update.rssiValid=1;update.rssi=s.signalDbm;
+#ifdef ATH10K_TAHOE
+        AirportWCL::TahoeLqmUpdate update{};
+        // Only real beacons advance the serial, so a dead AP still times out.
+        // The serial restarts per association; bound a wrapped difference.
+        const UInt32 beacons=UInt32(s.beaconFrameSerial-_nativeReportedBeacon);
+        update.receivedDelta=update.scheduledDelta=beacons>1000?1:beacons;
+        update.beaconValid=update.snapshotValid=update.countersValid=1;
+#else
+        AirportWCL::SequoiaLqmUpdate update{};
+#endif
+        update.rssiValid=1;update.rssi=s.signalDbm;
         if(post(AirportWCL::LqmUpdate,&update,sizeof(update)))_nativeReportedBeacon=s.beaconFrameSerial;
     }
     if((_nativeWasUp || (_nativeLinkUpSent && !_nativeJoinPending)) && !up){
@@ -1502,8 +1620,45 @@ void Ath10kPCIDevice::serviceNativeNotifications(UInt64 now) {
         }
     }
     if(up){_nativeWasUp=true;bcopy(s.bssid,_nativeLastBSSID,6);}
+    // Firmware is about to be rebuilt after sleep. Tell WCL only once every
+    // event of the old instance has been delivered; it then drops stale jobs.
+    // Unavailable must come first: it makes WCL defer system state and replay
+    // awake and power-on with the next DriverAvailable. A reset on its own halts
+    // the scan manager until the user toggles WiFi.
+    if(_nativeResetRequested && !nativeEventsPending()){
+        if(!_nativeUnavailable){
+            AirportWCL::DriverAvailability gone{};gone.version=3;gone.available=0;gone.reason=0xe0821804;
+            if(post(AirportWCL::DriverAvailable,&gone,sizeof(gone)))_nativeUnavailable=true;
+        }
+        UInt32 reset=0;
+        if(_nativeUnavailable && post(AirportWCL::ResetInterface,&reset,sizeof(reset)))_nativeResetRequested=false;
+    }
 }
 
+bool Ath10kPCIDevice::nativeEventsPending() const {
+    return _nativeScanPending || _nativeJoinPending || _nativeAbortRequested || _nativeWasUp || _nativeLinkUpSent;
+}
+// Radio gate held. An undelivered event of the old firmware instance must not
+// be completed against the new one.
+void Ath10kPCIDevice::resetNativeForResume() {
+    discardNativeSecurity();
+    _nativeResetRequested=false;
+    _nativeScanPending=_nativeJoinPending=_nativeAbortRequested=false;
+    _nativeAssocSent=_nativeBeaconSent=_nativeJoinBSSSent=_nativeLinkUpSent=false;
+    _nativeWasUp=_nativeDeauthSent=_nativeJoinFailed=false;
+    _nativeScanResultIndex=_nativeScanResultsEmitted=0;_nativeScanStreamed=false;
+    _nativeBSSBytes=0;_nativeReportedBeacon=0;_nativeMACSubmitted=false;
+    AthSecurity::wipe(&_nativeJoin,sizeof(_nativeJoin));
+    bzero(_nativeLastBSSID,sizeof(_nativeLastBSSID));
+    if(_nativeSecurity){_nativeSecurity->reset();_nativeSecurity->cachedGeneration=~0u;}
+}
+// Radio gate held. Same announcement as at boot: WCL reloads capabilities and
+// channels, then airportd evaluates auto-join on the interface it already owns.
+void Ath10kPCIDevice::announceNativeResume() {
+    _nativeReadyPublished=_nativeReadyResetSent=_nativeReadyRepeat=false;
+    _nativeReadyRequested=true;_networkEnabled=true;
+    requestNativeService();
+}
 // Runs under the network workloop gate; no radio commands run concurrently.
 const char *Ath10kPCIDevice::serviceNativeMAC(UInt64 now) {
     if(!_nativeMACActive)return nullptr;

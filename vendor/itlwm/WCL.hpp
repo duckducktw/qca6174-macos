@@ -77,6 +77,30 @@ struct SequoiaLqmUpdate {
 static_assert(sizeof(SequoiaLqmUpdate) == 0x150, "Sequoia LQM size");
 static_assert(offsetof(SequoiaLqmUpdate, rssi) == 4, "Sequoia LQM RSSI offset");
 
+// Tahoe requires exactly 0x1dc bytes. The RSSI prefix is unchanged, and the
+// beacon counters feed WCLNetManager's link watchdog: without all of
+// receivedDelta, beaconValid, snapshotValid and countersValid, macOS reports
+// "missed beacons" 60 s after link up and leaves the network.
+struct TahoeLqmUpdate {
+    uint8_t rssiValid;
+    uint8_t reserved0[3];
+    int32_t rssi;
+    uint8_t reserved1[0x28 - 8];
+    uint32_t receivedDelta;
+    uint32_t scheduledDelta;
+    uint8_t beaconValid;
+    uint8_t reserved2[0x1d8 - 0x31];
+    uint8_t snapshotValid;
+    uint8_t countersValid;
+    uint8_t tail[2];
+};
+static_assert(sizeof(TahoeLqmUpdate) == 0x1dc, "Tahoe LQM size");
+static_assert(offsetof(TahoeLqmUpdate, rssi) == 4, "Tahoe LQM RSSI offset");
+static_assert(offsetof(TahoeLqmUpdate, receivedDelta) == 0x28, "Tahoe LQM beacon delta offset");
+static_assert(offsetof(TahoeLqmUpdate, beaconValid) == 0x30, "Tahoe LQM beacon valid offset");
+static_assert(offsetof(TahoeLqmUpdate, snapshotValid) == 0x1d8, "Tahoe LQM snapshot valid offset");
+static_assert(offsetof(TahoeLqmUpdate, countersValid) == 0x1d9, "Tahoe LQM counters valid offset");
+
 // WCLNetManager::handleLqmUpdate consumes this 0x1dc snapshot.
 // Only beacon reception is valid; unavailable radio measurements stay invalid.
 struct LqmBeaconUpdate {

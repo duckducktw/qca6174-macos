@@ -47,20 +47,26 @@ inline bool nativeBeaconInfo(const UInt8 *frame,size_t length,void *out,size_t c
     bcopy(frame,bytes+4,length);return true;
 }
 
-// Fixed Sequoia 15.2+ ABI. Tahoe uses a different extended-BSS layout.
+// Rates, HT, VHT and HE keep their Sequoia offsets on Tahoe; an MLO context at
+// 0xdc moves the RSN IE from 0xdd to 0x113 (AppleBCMWLANNetAdapter::getExtendedBssInfo).
+#ifdef ATH10K_TAHOE
+static constexpr size_t kNativeExtendedBSSBytes=0x214,kNativeExtendedBSSRSN=0x113;
+#else
+static constexpr size_t kNativeExtendedBSSBytes=0x1e0,kNativeExtendedBSSRSN=0xdd;
+#endif
 struct NativeExtendedBSSInput {
     const UInt8 *rates=nullptr,*htRates=nullptr,*rsn=nullptr;
     size_t rateCount=0,htRateCount=0,rsnLength=0;
     UInt16 vhtMap=0xffff;
 };
 inline bool nativeExtendedBSS(const NativeExtendedBSSInput &in,void *out,size_t capacity) {
-    if(!out || capacity<0x1e0 || !in.rates || !in.rateCount || in.rateCount>32 ||
+    if(!out || capacity<kNativeExtendedBSSBytes || !in.rates || !in.rateCount || in.rateCount>32 ||
        in.htRateCount>16 || (in.htRateCount && !in.htRates) ||
        in.rsnLength>257 || (in.rsnLength && (!in.rsn ||
        in.rsn[0]!=48 || in.rsnLength<2 || in.rsnLength!=size_t(in.rsn[1])+2 ||
        !AirportWCL::validIEs(in.rsn,in.rsnLength))))return false;
     for(size_t i=0;i<in.htRateCount;++i)if(in.htRates[i]>=96)return false;
-    auto bytes=static_cast<UInt8 *>(out);bzero(bytes,0x1e0);
+    auto bytes=static_cast<UInt8 *>(out);bzero(bytes,kNativeExtendedBSSBytes);
     Ath10k::htcWriteLE32(bytes,1);
     // apple80211_rate_set_data has 15 entries (12 bytes each).
     const size_t count=in.rateCount<15?in.rateCount:15;
@@ -74,7 +80,7 @@ inline bool nativeExtendedBSS(const NativeExtendedBSSInput &in,void *out,size_t 
     Ath10k::htcWriteLE32(bytes+0xcc,1);bytes[0xd0]=in.vhtMap&255;bytes[0xd1]=in.vhtMap>>8;
     // HE is unavailable on QCA9377. Never advertise a fabricated HE MCS map.
     Ath10k::htcWriteLE32(bytes+0xd4,1);bytes[0xd8]=bytes[0xd9]=0xff;
-    if(in.rsnLength)bcopy(in.rsn,bytes+0xdd,in.rsnLength);
+    if(in.rsnLength)bcopy(in.rsn,bytes+kNativeExtendedBSSRSN,in.rsnLength);
     return true;
 }
 // Shared by the real adapter and sanitizer-backed host tests.

@@ -13,7 +13,26 @@ extern "C" kmod_info_t kmod_info;
 
 #if defined(ATH10K_VENTURA) || defined(ATH10K_NATIVE)
 #define super IO80211Controller
-OSDefineMetaClassAndStructors(Ath10kPCIDevice, IO80211Controller)
+// Recovery switch: boot with -ath10koff, or in Safe Mode (-x), and this class is
+// never instantiated. IO80211Controller::init()/free() run around probe(), so a
+// probe-only check would be too late to rescue a machine that panics there.
+static bool ath10kDisabledByBootArg()
+{
+    UInt32 value=0;
+    if(PE_parse_boot_argn("-ath10koff",&value,sizeof(value)))return true;
+    return PE_parse_boot_argn("-x",&value,sizeof(value));
+}
+OSDefineMetaClassWithInit(Ath10kPCIDevice, IO80211Controller, )
+OSObject *Ath10kPCIDevice::MetaClass::alloc() const
+{
+    if(ath10kDisabledByBootArg()){
+        IOLog("Ath10kMac: disabled by -ath10koff or Safe Mode\n");
+        return nullptr; // IOKit skips the personality; the card stays untouched.
+    }
+    return new Ath10kPCIDevice;
+}
+Ath10kPCIDevice::Ath10kPCIDevice() : IO80211Controller(&gMetaClass)
+{ gMetaClass.instanceConstructed(); }
 #else
 #define super IOEthernetController
 OSDefineMetaClassAndStructors(Ath10kPCIDevice, IOEthernetController)
@@ -120,15 +139,29 @@ static bool ath10kRegistryPCIID(IOService *provider,const char *key,UInt16 &valu
 }
 
 #ifdef ATH10K_NATIVE
+// Private vtables are verified per Darwin minor; never match an unverified one.
+static bool ath10kNativeKernelSupported()
+{
+#ifdef ATH10K_TAHOE
+    return version_major==25 && version_minor==6; // verified against 25G342 (26.7.3)
+#else
+    return version_major==24 && version_minor>=2;
+#endif
+}
+
 static bool ath10kNativePCIIdentity(UInt16 vendor,UInt16 device,UInt16 subsystemVendor,UInt16 subsystem)
 {
     return vendor==0x168c && ((device==0x42 && subsystemVendor==0x1a3b && subsystem==0x2b51) ||
-        (device==0x3e && subsystemVendor==0x11ad && subsystem==0x0807));
+        (device==0x3e && subsystemVendor==0x11ad && subsystem==0x0807) ||
+        (device==0x3e && subsystemVendor==0x1043 && subsystem==0x86cd));
 }
 #endif
 
 IOService *Ath10kPCIDevice::probe(IOService *provider, SInt32 *score)
 {
+#ifdef ATH10K_NATIVE
+    if(ath10kDisabledByBootArg())return nullptr;
+#endif
     // Kernel logging is not observable on every host, so expose the match
     // decision through the registry as well.
     if (provider) provider->setProperty("Ath10kProbeEntry", kOSBooleanTrue);
@@ -148,7 +181,7 @@ IOService *Ath10kPCIDevice::probe(IOService *provider, SInt32 *score)
 #ifdef ATH10K_NATIVE
     // Reject foreign subsystem/OS before opening PCI or starting firmware DMA.
     UInt16 subsystemVendor=0,subsystem=0;
-    if(version_major!=24 || version_minor<2 ||
+    if(!ath10kNativeKernelSupported() ||
        !ath10kRegistryPCIID(pci,"subsystem-vendor-id",subsystemVendor) ||
        !ath10kRegistryPCIID(pci,"subsystem-id",subsystem) ||
        !ath10kNativePCIIdentity(vendor,device,subsystemVendor,subsystem))return nullptr;
@@ -171,6 +204,9 @@ IOService *Ath10kPCIDevice::probe(IOService *provider, SInt32 *score)
 
 bool Ath10kPCIDevice::start(IOService *provider)
 {
+#ifdef ATH10K_NATIVE
+    if(ath10kDisabledByBootArg())return false;
+#endif
     if(auto *country=OSDynamicCast(OSString,getProperty("Ath10kCountryCode"))){
         const char *value=country->getCStringNoCopy();
         _regulatory.country=Ath10k::regulatoryCountry(value);
@@ -178,7 +214,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
     if(auto *indoor=OSDynamicCast(OSBoolean,getProperty("Ath10kIndoor")))_regulatory.indoor=indoor->isTrue();
     if(auto *power=OSDynamicCast(OSNumber,getProperty("Ath10kTxPowerDbm"))){
         const UInt32 value=power->unsigned32BitValue();
-        _regulatory.ceilingHalfDbm=static_cast<UInt8>(value>=1 && value<=10?2*value:0);
+        _regulatory.ceilingHalfDbm=static_cast<UInt8>(value>=1 && value<=20?2*value:0);
     }
     if(auto *dfs=OSDynamicCast(OSBoolean,getProperty("Ath10kStationDFS")))_regulatory.stationDFS=dfs->isTrue();
     if(auto *timeout=OSDynamicCast(OSNumber,getProperty("Ath10kBeaconTimeoutMs"))){
@@ -188,7 +224,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
     provider->setProperty("Ath10kStartPhase", "entry");
 
 #ifdef ATH10K_NATIVE
-    if (version_major!=24 || version_minor<2) return false;
+    if (!ath10kNativeKernelSupported()) return false;
     UInt32 diagnosticStage = 0;
     if (auto *stage = OSDynamicCast(OSNumber, getProperty("Ath10kDiagnosticStage")))
         diagnosticStage = stage->unsigned32BitValue();
@@ -776,6 +812,35 @@ void Ath10kPCIDevice::drainControlWorkers()
 #endif
 }
 
+void Ath10kPCIDevice::releaseHardwareBuffers()
+{
+    _ceDiagBounce.release();
+    _bmiRequestBuffer.release();
+    _bmiResponseBuffer.release();
+    _htcReadyBuffer.release();
+    _htcControlBuffer.release();
+    _wmiRxBuffer.release();
+    _wmiTxBuffer.release();
+    for(auto &memory:_wmiHostMemory)memory.release();
+    for(auto &buffer:_httRecycled)buffer.release();
+    _httTxBuffer.release();_httRxIndex.release();_httRxRing.release();_httRxPool.release();
+    _connectionCommand.release();_packetBuffer.release();_packetCommand.release();_packetFragments.release();
+    for(auto &buffers:_dataBuffers){buffers.payload.release();buffers.command.release();buffers.fragments.release();}
+    _dmaTestBuffer.release();
+    releaseCERings();
+    releaseDeviceDMAMapper();
+}
+
+const UInt8 *Ath10kPCIDevice::radioMAC() const
+{
+#ifdef ATH10K_NATIVE
+    // The firmware vdev must match the BSD address, which may be a private one
+    // that outlives the firmware instance it was first applied to.
+    if(_nativeMACValid)return _nativeMACCurrent;
+#endif
+    return _wmiInit.mac;
+}
+
 void Ath10kPCIDevice::stop(IOService *provider)
 {
     drainControlWorkers();
@@ -818,21 +883,7 @@ void Ath10kPCIDevice::stop(IOService *provider)
     }
     restorePCIeBringupParity();
     if (releaseDMA) {
-        _ceDiagBounce.release();
-        _bmiRequestBuffer.release();
-        _bmiResponseBuffer.release();
-        _htcReadyBuffer.release();
-        _htcControlBuffer.release();
-        _wmiRxBuffer.release();
-        _wmiTxBuffer.release();
-        for(auto &memory:_wmiHostMemory)memory.release();
-        for(auto &buffer:_httRecycled)buffer.release();
-        _httTxBuffer.release();_httRxIndex.release();_httRxRing.release();_httRxPool.release();
-        _connectionCommand.release();_packetBuffer.release();_packetCommand.release();_packetFragments.release();
-        for(auto &buffers:_dataBuffers){buffers.payload.release();buffers.command.release();buffers.fragments.release();}
-        _dmaTestBuffer.release();
-        releaseCERings();
-        releaseDeviceDMAMapper();
+        releaseHardwareBuffers();
     }
     _regs.detach();
     unmapBAR0();
@@ -884,21 +935,7 @@ void Ath10kPCIDevice::free()
     const bool releaseDMA = stopDMAForRelease();
     restorePCIeBringupParity();
     if (releaseDMA) {
-        _ceDiagBounce.release();
-        _bmiRequestBuffer.release();
-        _bmiResponseBuffer.release();
-        _htcReadyBuffer.release();
-        _htcControlBuffer.release();
-        _wmiRxBuffer.release();
-        _wmiTxBuffer.release();
-        for(auto &memory:_wmiHostMemory)memory.release();
-        for(auto &buffer:_httRecycled)buffer.release();
-        _httTxBuffer.release();_httRxIndex.release();_httRxRing.release();_httRxPool.release();
-        _connectionCommand.release();_packetBuffer.release();_packetCommand.release();_packetFragments.release();
-        for(auto &buffers:_dataBuffers){buffers.payload.release();buffers.command.release();buffers.fragments.release();}
-        _dmaTestBuffer.release();
-        releaseCERings();
-        releaseDeviceDMAMapper();
+        releaseHardwareBuffers();
     }
     _regs.detach();
     unmapBAR0();
@@ -2807,7 +2844,7 @@ const char *Ath10kPCIDevice::serviceRxSetup(UInt64 nowMs)
         if(ce==3 && _wmi.credits.outstanding)return "rx-setup-credit-outstanding";
         auto *frame=static_cast<UInt8 *>(buffer.virtualAddress());
         const UInt32 bytes=Ath10k::buildRxSetup(frame,static_cast<UInt32>(buffer.length()),s.stage,
-            _htcWMIControl.endpoint,_htcHTTData.endpoint,_wmiInit.mac,
+            _htcWMIControl.endpoint,_htcHTTData.endpoint,radioMAC(),
             _httRxIndex.dmaAddress(),_httRxRing.dmaAddress());
         if(!Ath10k::dmaSpan32(buffer.dmaAddress(),bytes))return "rx-setup-tx-address";
         if(!bytes || (bytes-8)>(ce==3?_htcWMIControl.maxMessageSize:_htcHTTData.maxMessageSize))return "rx-setup-build";
@@ -3070,7 +3107,7 @@ const char *Ath10kPCIDevice::serviceWMIVdevCreate(UInt64 nowMs)
             snap.srcWriteIndex!=_rxSetup.wmiNext || !_ceSrcRings[3].syncFromDevice()) return state.status;
         state.status="vdev-create-build";
         if (!Ath10k::buildWMIVdevCreate(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),
-            static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,_wmiInit.mac)) return state.status;
+            static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,radioMAC())) return state.status;
         state.txSlot=snap.srcWriteIndex;state.txNext=Ath10k::ceRingNext(state.txSlot,entries);
         auto *ring=static_cast<Ath10k::CEDescriptor32 *>(_ceSrcRings[3].virtualAddress());
         auto *desc=&ring[state.txSlot];bzero(desc,sizeof(*desc));
@@ -3255,6 +3292,14 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
     // CSA may arrive after native scan admission. Cancel before acquiring
     // firmware ownership; an already submitted scan follows STOP_SCAN below.
     if(_connection.csa.phase!=Ath10k::ChannelSwitchPhase::Idle || _connection.pmfTXPending)state.cancelRequested=true;
+#ifdef ATH10K_NATIVE
+    // The boot-time sweep has no requester after wake; it would only make
+    // airportd's first auto-join scans fail as busy for several seconds.
+    if(_nativeSkipSweep && !state.attempted && !_nativeScanPending){
+        _nativeSkipSweep=false;state.completed=true;state.terminal=true;
+        state.status="scan-skipped-after-resume";return nullptr;
+    }
+#endif
     // An accepted request cancelled before submission owns no DMA or firmware
     // scan. Finish it locally instead of starting a scan merely to stop it.
     if(!state.attempted && state.cancelRequested){

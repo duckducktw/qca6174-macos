@@ -67,6 +67,13 @@ int main(){
         frame.erase(frame.begin()+42,frame.begin()+45);
         frame.push_back(61);frame.push_back(22);frame.push_back(channel);
         frame.insert(frame.end(),21,0);
+        // A 5 GHz AP may repeat its channel in, or misuse, the DS element.
+        for(UInt8 ds:{channel,UInt8(0),UInt8(6)}){
+            Ath10k::WMIBSSCache withDS;auto extra=frame;
+            extra.push_back(3);extra.push_back(1);extra.push_back(ds);
+            Ath10k::recordWMIBSS(withDS,extra.data(),extra.size(),channel,42,0);
+            assert(withDS.count==1 && !withDS.malformed && withDS.entries[0].advertisedChannel==channel);
+        }
         ScanDriver five;five.launch();auto packet=wrapMgmt(frame);
         Ath10k::htcWriteLE32(packet.data()+16,channel);
         five.deliver(2,packet);five.tick(1040);

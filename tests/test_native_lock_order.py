@@ -139,7 +139,7 @@ class NativeLockOrder(unittest.TestCase):
         setup=native.split("bool Ath10kPCIDevice::prepareNativeInterface()",1)[1].split("void Ath10kPCIDevice::discardNativeSecurity()",1)[0]
         self.assertIn("prepareRegistrationInfo(registration)",setup)
         self.assertNotIn("IOMalloc(sizeof(registration))",setup)
-        for entry,base in [("void Ath10kNativeInterface::stop(","IO80211InfraProtocol::stop"),("void Ath10kNativeInterface::free()","IO80211InfraProtocol::free"),("IOReturn Ath10kNativeInterface::deregisterLogicalLink()","IO80211InfraProtocol::deregisterLogicalLink")]:
+        for entry,base in [("void Ath10kNativeInterface::stop(","stopBase(provider)"),("void Ath10kNativeInterface::free()","IO80211InfraProtocol::free"),("IOReturn Ath10kNativeInterface::deregisterLogicalLink()","IO80211InfraProtocol::deregisterLogicalLink")]:
             body=native.split(entry,1)[1].split("\n}",1)[0]
             self.assertLess(body.index("detachRegistrationLoan()"),body.index(base))
         factory=native.split("bool Ath10kNativeInterface::prepareRegistrationInfo(",1)[1].split("void Ath10kNativeInterface::detachRegistrationLoan()",1)[0]
