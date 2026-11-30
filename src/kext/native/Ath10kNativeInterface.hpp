@@ -229,7 +229,7 @@ public:
     IOReturn setCONGESTION_CTRL_IND(apple80211_congestion_control_indication* data) override { return kIOReturnUnsupported; }
     IOReturn setSTAND_ALONE_MODE_STATE(apple80211_standalone_state* data) override { return kIOReturnUnsupported; }
     IOReturn setIPV6_PARAMS(apple80211_ipv6_params* data) override { return kIOReturnUnsupported; }
-    IOReturn setINFRA_ENUMERATED(apple80211_infra_enumerated* data) override { return kIOReturnUnsupported; }
+    IOReturn setINFRA_ENUMERATED(apple80211_infra_enumerated* data) override { return perform(AthNativeOp::InfraEnumerated,data); }
     IOReturn setLMTPC_CONFIG(apple80211_lmtpc_config* data) override { return kIOReturnUnsupported; }
     IOReturn setTRAFFIC_ENG_PARAMS(apple80211_traffic_eng_params* data) override { return kIOReturnUnsupported; }
     IOReturn setLE_SCAN_PARAM(apple80211_le_scan_params* data) override { return kIOReturnUnsupported; }

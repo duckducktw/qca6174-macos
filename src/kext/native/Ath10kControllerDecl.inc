@@ -96,7 +96,7 @@ private:
     bool _nativeAttached=false,_nativeControllerAttached=false,_nativeStarted=false,_nativeStopping=false;
     UInt32 _nativeReportedBeacon=0;
     int _nativeReportedQuality=-2;
-    bool _nativeReadyPublished=false,_nativeReadyRequested=false,_nativeAbortRequested=false,_nativeReadyResetSent=false;
+    bool _nativeReadyPublished=false,_nativeReadyRequested=false,_nativeAbortRequested=false,_nativeReadyResetSent=false,_nativeReadyRepeat=false,_nativeReadyRepeated=false;
     UInt64 _nativeJoinDeadline=0;
     AirportWCL::JoinRequest _nativeJoin{};
     AirportWCL::ScanRequest _nativeScan{};

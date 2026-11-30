@@ -540,7 +540,7 @@ IONetworkInterface *Ath10kPCIDevice::createInterface() {
     OSSafeReleaseNULL(interface);return nullptr;
 }
 bool Ath10kPCIDevice::prepareNativeInterface() {
-    _nativeStopping=false;_nativeReadyRequested=_nativeAbortRequested=_nativeReadyResetSent=false;
+    _nativeStopping=false;_nativeReadyRequested=_nativeAbortRequested=_nativeReadyResetSent=_nativeReadyRepeat=_nativeReadyRepeated=false;
     _nativeAssocSent=_nativeBeaconSent=_nativeJoinBSSSent=_nativeLinkUpSent=false;
     _nativeWasUp=_nativeDeauthSent=_nativeJoinFailed=false;
     _nativeScanResultIndex=_nativeScanResultsEmitted=0;_nativeScanStreamed=false;_nativePostError=kIOReturnSuccess;
@@ -583,7 +583,7 @@ bool Ath10kPCIDevice::prepareNativeInterface() {
     _nativeInterface->_baseStarted=true;
     _nativeStarted=true;_networkEnabled=true;
     _networkInterface->registerService();
-#ifdef ATH10K_TAHOE
+    #ifdef ATH10K_TAHOE
     setProperty("Ath10kNativeABI","Tahoe-26-WCL-experimental");
 #else
     setProperty("Ath10kNativeABI","Sequoia-15.2-WCL-experimental");
@@ -1005,7 +1005,7 @@ void Ath10kPCIDevice::releaseNativeInterface() {
         if(stillAttached)_nativeInterface->detach(this);
         OSSafeReleaseNULL(_nativeInterface);
     }
-    _nativeStarted=_nativeAttached=_nativeControllerAttached=_nativeReadyPublished=false;
+    _nativeStarted=_nativeAttached=_nativeControllerAttached=_nativeReadyPublished=_nativeReadyRepeat=_nativeReadyRepeated=false;
     if(_nativeServiceLock){IOLockFree(_nativeServiceLock);_nativeServiceLock=nullptr;}
     if(_nativeSecurity){delete _nativeSecurity;_nativeSecurity=nullptr;}
     AthSecurity::wipe(&_nativeJoin,sizeof(_nativeJoin));
@@ -1152,8 +1152,8 @@ IOReturn Ath10kPCIDevice::nativeRequestGated(AthNativeOp op,void *data) {
     auto &s=_connection;using N=AthNativeOp;
     if(!data && op!=N::setCLEAR_PMKSA_CACHE && op!=N::setWCL_SCAN_ABORT &&
        op!=N::setWCL_JOIN_ABORT && op!=N::setWCL_LEAVE_NETWORK && op!=N::setWCL_LINK_UP_DONE &&
-       op!=N::NativeReady)return kIOReturnBadArgument;
-    if((_nativeMACActive || _nativeMACWaiting) && op!=N::MACSet && op!=N::PowerGet && op!=N::getHW_ADDR)return kIOReturnBusy;
+       op!=N::NativeReady && op!=N::InfraEnumerated)return kIOReturnBadArgument;
+    if((_nativeMACActive || _nativeMACWaiting) && op!=N::MACSet && op!=N::PowerGet && op!=N::getHW_ADDR && op!=N::InfraEnumerated)return kIOReturnBusy;
     switch(op){
     case N::getHT_CAPABILITY:case N::getVHT_CAPABILITY:return nativePHYCapabilities(op,data);
     case N::MACSet:{
@@ -1189,6 +1189,13 @@ IOReturn Ath10kPCIDevice::nativeRequestGated(AthNativeOp op,void *data) {
         if(!_nativeStarted || !_nativeInterface || !_networkInterface)return kIOReturnNotReady;
         if(_nativeReadyPublished)return kIOReturnSuccess;
         _nativeReadyRequested=true;requestNativeService();return kIOReturnSuccess;}
+    case N::InfraEnumerated:
+        // airportd sends this once it has registered an interface that appeared
+        // after its launch. Such an interface counts as unavailable, and so is
+        // excluded from auto-join, until airportd itself sees DRIVER_AVAILABLE.
+        // The boot-time event usually predates its registration: repeat it once.
+        if(!_nativeReadyRepeated){_nativeReadyRepeat=true;requestNativeService();}
+        return kIOReturnSuccess;
     case N::PowerGet:{auto d=static_cast<apple80211_power_data *>(data);bzero(d,sizeof(*d));d->version=1;d->num_radios=1;d->power_state[0]=_nativeRadioOn?1:0;return kIOReturnSuccess;}
     case N::PowerSet:{auto d=static_cast<apple80211_power_data *>(data);if(d->num_radios!=1 || d->power_state[0]>1)return kIOReturnBadArgument;
         _nativeRadioOn=d->power_state[0];if(!_nativeRadioOn){_wmiScan.cancelRequested=true;s.cancelRequested=true;s.portAuthorized=false;discardNativeSecurity();networkLink(false);}
@@ -1473,6 +1480,17 @@ void Ath10kPCIDevice::serviceNativeNotifications(UInt64 now) {
             AirportWCL::DriverAvailability ready{};ready.version=3;ready.available=1;ready.reason=0xe0821803;
             if(post(AirportWCL::DriverAvailable,&ready,sizeof(ready))){
                 _nativeReadyPublished=true;_nativeReadyRequested=false;
+            }
+        }
+    }
+    if(_nativeReadyRepeat && _nativeReadyPublished && _wmiLive.active){
+        // A connected interface is already known to be available.
+        if(_nativeWasUp)_nativeReadyRepeat=false;
+        else{
+            AirportWCL::DriverAvailability ready{};ready.version=3;ready.available=1;ready.reason=0xe0821803;
+            if(post(AirportWCL::DriverAvailable,&ready,sizeof(ready))){
+                _nativeReadyRepeat=false;_nativeReadyRepeated=true;
+                setProperty("Ath10kNativeReadyRepeated",true);
             }
         }
     }
