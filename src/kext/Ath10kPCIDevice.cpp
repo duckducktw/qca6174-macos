@@ -178,7 +178,7 @@ bool Ath10kPCIDevice::start(IOService *provider)
     if(auto *indoor=OSDynamicCast(OSBoolean,getProperty("Ath10kIndoor")))_regulatory.indoor=indoor->isTrue();
     if(auto *power=OSDynamicCast(OSNumber,getProperty("Ath10kTxPowerDbm"))){
         const UInt32 value=power->unsigned32BitValue();
-        _regulatory.ceilingHalfDbm=static_cast<UInt8>(value>=1 && value<=10?2*value:0);
+        _regulatory.ceilingHalfDbm=static_cast<UInt8>(value>=1 && value<=20?2*value:0);
     }
     if(auto *dfs=OSDynamicCast(OSBoolean,getProperty("Ath10kStationDFS")))_regulatory.stationDFS=dfs->isTrue();
     if(auto *timeout=OSDynamicCast(OSNumber,getProperty("Ath10kBeaconTimeoutMs"))){

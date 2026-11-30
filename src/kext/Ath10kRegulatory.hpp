@@ -13,7 +13,7 @@ inline const RegulatoryPair *regulatoryPair(UInt32 rd){
 struct RegulatoryPolicy {
     const RegulatoryCountry *country=regulatoryCountry("00"),*boardCountry=nullptr;
     UInt32 eepromRD=0,domain=0x64,low2=2300,high2=3000,low5=4800,high5=5925;
-    UInt8 ceilingHalfDbm=20;   // firmware radio TX power (buildWMIRadio validates <=20, i.e. 10 dBm)
+    UInt8 ceilingHalfDbm=40;   // firmware radio TX power: 20 dBm, the world limit Linux also programs
     UInt8 powerCeilingHalfDbm=40;// assoc-time clamp for our own candidate (20 dBm); 2.4 GHz is legal to 30 dBm EIRP
     UInt16 ctl2=0xff,ctl5=0xff;
     bool indoor=false,firmwareCapsValid=false,stationDFS=false;
