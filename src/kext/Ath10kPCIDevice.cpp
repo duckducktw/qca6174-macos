@@ -3207,6 +3207,21 @@ const char *Ath10kPCIDevice::serviceWMIScanChannels(UInt64 nowMs)
         state.status="scan-channels-build";
         if (!Ath10k::buildWMIScanChannels(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),
             static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,&_regulatory)) return state.status;
+        {
+            // Channels this request put in front of the firmware (same filter as the builder).
+            const UInt64 want=
+#ifdef ATH10K_NATIVE
+                Ath10k::wmiRequestedScanMask(_nativeScanPending && _nativeScan.channelCount?_nativeScan.channels:nullptr,sizeof(_nativeScan.channels));
+#else
+                ~UInt64(0);
+#endif
+            char list[200];UInt32 w=0,n=0;list[0]=0;
+            for(UInt32 k=0;k<Ath10k::kWMIScanChannelCount && w+8<sizeof(list);++k)
+                if((want&(UInt64(1)<<k)) && Ath10k::regulatoryScanChannel(_regulatory,Ath10k::wmiScanChannel(k))){
+                    w+=snprintf(list+w,sizeof(list)-w,"%u,",(unsigned)Ath10k::wmiScanChannel(k));++n;}
+            setProperty("Ath10kScanSentFreqs",list);
+            setProperty("Ath10kScanSentCount",(UInt64)n,32);
+        }
         const UInt32 frameBytes=8+Ath10k::htcReadLE16(static_cast<const UInt8 *>(_wmiTxBuffer.virtualAddress())+2);
         state.txSlot=snap.srcWriteIndex;state.txNext=Ath10k::ceRingNext(state.txSlot,entries);
         auto *ring=static_cast<Ath10k::CEDescriptor32 *>(_ceSrcRings[3].virtualAddress());
