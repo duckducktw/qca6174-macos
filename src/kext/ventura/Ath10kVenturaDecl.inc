@@ -382,7 +382,7 @@ private:
     // machine, which owns the firmware key install and the controlled port.
     // Opaque on purpose: the template type stays out of this header.
     struct Ath10kVenturaSupplicant *_venturaSecurity = nullptr;
-    IOReturn venturaSecurityArm(const UInt8 *psk, UInt32 pskLength, UInt8 akm);
+    IOReturn venturaSecurityArm(const UInt8 *psk, UInt32 pskLength, UInt8 akm, bool keyIsPMK = false);
     bool venturaSecurityAccept(unsigned int result);
     const char *venturaSecurityService(UInt64 nowMs);
     void venturaSecurityStop();

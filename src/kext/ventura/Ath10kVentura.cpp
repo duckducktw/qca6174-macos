@@ -1583,7 +1583,7 @@ static bool venturaDerivePMK(const UInt8 *psk, UInt32 length, const UInt8 *ssid,
     return true;
 }
 
-IOReturn Ath10kPCIDevice::venturaSecurityArm(const UInt8 *psk, UInt32 pskLength, UInt8 akm)
+IOReturn Ath10kPCIDevice::venturaSecurityArm(const UInt8 *psk, UInt32 pskLength, UInt8 akm, bool keyIsPMK)
 {
     IOService *probe = getProvider();
     auto &s = _connection;
@@ -1601,7 +1601,12 @@ IOReturn Ath10kPCIDevice::venturaSecurityArm(const UInt8 *psk, UInt32 pskLength,
         _venturaSecurity->supplicant.error = "none";
     }
     Ath10kVenturaSupplicant *sec = _venturaSecurity;
-    if (!venturaDerivePMK(psk, pskLength, s.ssid, s.ssidLength, sec->pmk)) {
+    // airportd hands over the finished 32-byte PMK (key_cipher_type=PMK). Running it
+    // through PBKDF2 again as if it were a passphrase yields a wrong PMK and the AP
+    // drops M2 - which is why that request used to be written off as "does not complete".
+    const bool pmkOk = keyIsPMK ? (pskLength == 32 && (bcopy(psk, sec->pmk, 32), true))
+                                : venturaDerivePMK(psk, pskLength, s.ssid, s.ssidLength, sec->pmk);
+    if (!pmkOk) {
         if (probe != nullptr) {
             char phase[64];
             snprintf(phase, sizeof(phase), "bad-psk len=%u", static_cast<unsigned>(pskLength));
@@ -2698,17 +2703,28 @@ SInt32 Ath10kPCIDevice::venturaDispatchRequest(unsigned int requestType, int req
         // zero-filled buffer is the correct answer for both.
         return kIOReturnSuccess;
     case APPLE80211_IOC_ASSOCIATE: {
-        // airportd's own apple80211_assoc_data (measured rsnlen=22, keylen=32) does not
-        // complete on this firmware path, while the watchdog's plain OPEN + WPA2-PSK
-        // request does. Running both at once made them race: the link came up and then
-        // dropped (AutoJoinPhase "assoc=no", ConnectionState disabled). So hand the
-        // join to the watchdog only - no direct venturaAssociate() from airportd's
-        // parameters - and fire it now instead of waiting for the 30 s tick.
+        // Native path: airportd carries the SSID, BSSID and the finished PMK
+        // (key_len=32, cipher=PMK). Join with exactly that and no other path, so two
+        // joins never race. Only a request that carries no key at all (an open-shaped
+        // click) falls back to the watchdog's stored-credential join.
+        const apple80211_assoc_data *req = static_cast<const apple80211_assoc_data *>(data);
+        if (req != nullptr && req->ad_key.key_len == 32 &&
+            req->ad_key.key_cipher_type == APPLE80211_CIPHER_PMK) {
+            if (IOService *probe = getProvider())
+                probe->setProperty("Ath10kAssocKick", "airportd-native");
+            const IOReturn rc = venturaAssociate(req);
+            if (IOService *probe = getProvider()) {
+                char note[32];
+                snprintf(note, sizeof(note), "rc=%x", static_cast<unsigned>(rc));
+                probe->setProperty("Ath10kAssocNativeRC", note);
+            }
+            return rc;
+        }
         if (IOService *probe = getProvider())
-            probe->setProperty("Ath10kAssocKick", "watchdog-only");
+            probe->setProperty("Ath10kAssocKick", "watchdog-fallback");
         if (_venturaAutoJoinCall == nullptr) {
             _venturaAutoJoinCall = thread_call_allocate_with_options(
-                venturaAutoJoinCall, this, THREAD_CALL_PRIORITY_KERNEL, 0);   // repeatable: ONCE burned the call on the first waiting-wmi re-arm
+                venturaAutoJoinCall, this, THREAD_CALL_PRIORITY_KERNEL, 0);
         }
         if (_venturaAutoJoinCall != nullptr)
             thread_call_enter(_venturaAutoJoinCall);
@@ -3387,7 +3403,11 @@ IOReturn Ath10kPCIDevice::venturaAssociate(const apple80211_assoc_data *request)
     if (wantsKey) {
         // Key material first: a failure here must refuse the join instead of
         // associating and then failing every handshake frame.
-        const IOReturn armed = venturaSecurityArm(keyBytes, keyLength, akm);
+        const bool keyIsPMK = (keyBytes == request->ad_key.key) && keyLength == 32 &&
+                              request->ad_key.key_cipher_type == APPLE80211_CIPHER_PMK;
+        if (probe != nullptr)
+            probe->setProperty("Ath10kAssocKeyKind", keyIsPMK ? "airportd-pmk" : "passphrase");
+        const IOReturn armed = venturaSecurityArm(keyBytes, keyLength, akm, keyIsPMK);
         if (armed != kIOReturnSuccess)
             return armed;
     } else {
