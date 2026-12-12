@@ -118,6 +118,16 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 - 需要 `ath10knoauto=1` 讓 watchdog 不搶先連線（否則開機時 watchdog 先 join，`AssocWho=kernel_task`）。
 - 未解：`networksetup -setairportnetwork` 回 `-3900`（CLI 端，連線之後仍會成功）；`Transmit Rate` 仍 0。
 
+## 3.6 5 GHz 實測（v319–v322，未打通）
+
+- 測試 AP 已能開 5G（`/etc/qca-test-ap/hostapd.5g.conf`：TW、ch36、VHT80、center 42；Acer 本機要先 `iw reg set TW`，否則 5G 全部 `no IR`）。目前 `hostapd.conf` 已還原成 2.4G（備份 `hostapd.2g.conf`）。
+- 驅動端：`Ath10kScanSentFreqs` 證實 38 個頻道（含全部 5G）都送進 WMI scan；但韌體約 1.4 s 就回 `scan-completed (type 2, reason 0)`，
+  `Ath10kWMIScanChannelInfoMask` 只有 2.4G 頻道，BSS 快取沒有任何 5G BSS（連 Qoonet 5G 也沒有）。
+  → 韌體根本沒去掃 5G；不是 airportd 的頻道清單、也不是 regulatoryScanChannel 過濾的問題。
+- 試過 `kWMIScanAirportdDwellMs` 110→200：**退步**（掃不到 ch6 的測試 AP，連不上），已還原 110。
+- 下一步候選（未做）：比對 Linux ath10k 對同一張卡的 `WMI_SCAN_CHAN_LIST`／`pdev_set_regdomain`（ctl5g、dfs_domain）與我們送的差異；
+  或看韌體 `wmi_service_ready` 是否宣告 5G（`phy_capability` band 位）。
+
 ## 4. 還沒解決的（下一個 session 的主線）
 
 ### 4.1 airportd 自己那條 4-way 關聯（本輪已量到牆在哪，不是猜的）
