@@ -118,15 +118,18 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 - 需要 `ath10knoauto=1` 讓 watchdog 不搶先連線（否則開機時 watchdog 先 join，`AssocWho=kernel_task`）。
 - 未解：`networksetup -setairportnetwork` 回 `-3900`（CLI 端，連線之後仍會成功）；`Transmit Rate` 仍 0。
 
-## 3.6 5 GHz 實測（v319–v322，未打通）
+## 3.6 5 GHz（v328 打通；VHT80-1SS）
 
-- 測試 AP 已能開 5G（`/etc/qca-test-ap/hostapd.5g.conf`：TW、ch36、VHT80、center 42；Acer 本機要先 `iw reg set TW`，否則 5G 全部 `no IR`）。目前 `hostapd.conf` 已還原成 2.4G（備份 `hostapd.2g.conf`）。
-- 驅動端：`Ath10kScanSentFreqs` 證實 38 個頻道（含全部 5G）都送進 WMI scan；但韌體約 1.4 s 就回 `scan-completed (type 2, reason 0)`，
-  `Ath10kWMIScanChannelInfoMask` 只有 2.4G 頻道，BSS 快取沒有任何 5G BSS（連 Qoonet 5G 也沒有）。
-  → 韌體根本沒去掃 5G；不是 airportd 的頻道清單、也不是 regulatoryScanChannel 過濾的問題。
-- 試過 `kWMIScanAirportdDwellMs` 110→200：**退步**（掃不到 ch6 的測試 AP，連不上），已還原 110。
-- 下一步候選（未做）：比對 Linux ath10k 對同一張卡的 `WMI_SCAN_CHAN_LIST`／`pdev_set_regdomain`（ctl5g、dfs_domain）與我們送的差異；
-  或看韌體 `wmi_service_ready` 是否宣告 5G（`phy_capability` band 位）。
+- **根因是我們自己的呼叫順序錯**：Ventura 路徑呼叫 `buildWMIScan(..., kWMIScanAirportdDwellMs)` 時，`110` 落在
+  `requested`（頻道 slot 位元遮罩）參數而不是 dwell → 實際只掃遮罩 bit 1–6 的五個 2.4 GHz 頻道（`VisitedMask=110`），
+  5G 從來沒進過掃描（`Ath10kScanSentCount=38` 只是 regulatory 過濾後的數字，不是真正送出的）。
+  修法：明確傳 `(dwell, ~0ULL)`。（v321 把 dwell 改 200 的「退步」其實是遮罩變成 200，不是 dwell 的問題。）
+- 診斷：`Ath10kWMIScanEvTrace`（韌體事件類型:頻率依序）、`Ath10kScanSentFreqs`、`Ath10kScanRegAllowed`（5G*1000+2.4G）、
+  boot-arg `ath10kscanband=5|2` 只掃單一頻段（用完請移除）。
+- 實測（測試 AP：TW ch36 VHT80，`hostapd.5g.conf`）：`ConnectionPHY=VHT80-1SS`、`Ath10kConnectionChannel=36`、
+  hostapd 端 tx 390 Mbit/s VHT-MCS9 80MHz、`APPLE80211_IOC_RATE=324`；
+  吞吐（AP HTTP、`curl --interface en1`、3 次）**29.1–30.7 MB/s ≈ 233–245 Mbps**；間隔 30 s 兩次讀值皆 connected-wpa2、ping 4/4。
+- 測 5G 前提：Acer 本機 `iw reg set TW`；AP 設定備份在 `/etc/qca-test-ap/hostapd.{2g,5g}.conf`。
 
 ## 4. 還沒解決的（下一個 session 的主線）
 

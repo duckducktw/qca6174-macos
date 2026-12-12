@@ -66,6 +66,8 @@ inline UInt8 channelDefinitionPowerHalfDbm(UInt32 primary,UInt32 center,UInt32 w
     }
     return limit;
 }
+// Diagnostic: 5 = only 5 GHz channels, 2 = only 2.4 GHz (boot-arg ath10kscanband). 0 = all.
+inline UInt32 &scanBandOnly(){static UInt32 v=0;return v;}  // NOTE: per-TU static; set and read in the same .cpp
 inline bool regulatoryScanChannel(const RegulatoryPolicy &p,UInt32 c){
     return wmiScanChannelAllowed(c) && regulatoryPower(p,c,c,20,false)!=0;
 }

@@ -2983,6 +2983,7 @@ IOReturn Ath10kPCIDevice::venturaScan(const apple80211_scan_data *request)
         _wmiScan.mgmtCount = 0;
         _wmiScan.mgmtBytes = 0;
         _wmiScan.visitedMask = 0;
+        _wmiScan.evTraceN = 0;
         _wmiScan.channelInfoCount = 0;
         _wmiScan.channelInfoErrors = 0;
         _wmiScan.channelInfoMask = 0;

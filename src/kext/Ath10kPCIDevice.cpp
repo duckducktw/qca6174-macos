@@ -1880,6 +1880,10 @@ void Ath10kPCIDevice::publishWMIRuntimeProperties()
     setProperty("Ath10kWMIScanReason",_wmiScan.reason,32);
     setProperty("Ath10kWMIScanFrequency",_wmiScan.frequency,32);
     setProperty("Ath10kWMIScanPlannedChannels","1,2,3,4,5,6,7,8,9,10,11,12,13,36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165");
+    {char t[360];UInt32 w=0;t[0]=0;
+        for(UInt32 k=0;k<_wmiScan.evTraceN && w+12<sizeof(t);++k)
+            w+=snprintf(t+w,sizeof(t)-w,"%x:%u ",(unsigned)(_wmiScan.evTrace[k]>>16),(unsigned)(_wmiScan.evTrace[k]&0xffff));
+        setProperty("Ath10kWMIScanEvTrace",t);}
     setProperty("Ath10kWMIScanVisitedMask",_wmiScan.visitedMask,64);
     setProperty("Ath10kWMIScanAllChannelsObserved",_wmiScan.visitedMask==((1ULL<<Ath10k::kWMIScanChannelCount)-1));
     setProperty("Ath10kWMIScanDwellMs",Ath10k::kWMIScanDwellMs,32);
@@ -3291,21 +3295,28 @@ const char *Ath10kPCIDevice::serviceWMIScan(UInt64 nowMs)
             snap.srcWriteIndex>=entries || snap.currentSrcRead!=snap.srcWriteIndex ||
             (!state.generation && snap.srcWriteIndex!=_wmiScanChannels.txNext) || !_ceSrcRings[3].syncFromDevice()) return state.status;
         state.status="scan-build";
+        {UInt32 c5=0,c2=0;for(UInt32 k=0;k<Ath10k::kWMIScanChannelCount;++k){
+            const UInt32 ch=Ath10k::wmiScanChannel(k);
+            if(Ath10k::regulatoryScanChannel(_regulatory,ch)){if(ch>14)++c5;else ++c2;}}
+         setProperty("Ath10kScanRegAllowed",c5*1000+c2,32);}
+        {UInt32 band=0;if(!PE_parse_boot_argn("ath10kscanband",&band,sizeof(band)))band=0;Ath10k::scanBandOnly()=band;setProperty("Ath10kScanBandArg",band,32);
+         setProperty("Ath10kScanBuildCap",(UInt64)_wmiTxBuffer.length(),32);}
         if (!Ath10k::buildWMIScan(static_cast<UInt8 *>(_wmiTxBuffer.virtualAddress()),
             static_cast<UInt32>(_wmiTxBuffer.length()),_htcWMIControl.endpoint,state.id,_connection.stage==Ath10k::LinkStage::Connected,&_regulatory,
 #ifdef ATH10K_NATIVE
             _nativeScanDwellMs,
             Ath10k::wmiRequestedScanMask(_nativeScanPending && _nativeScan.channelCount?_nativeScan.channels:nullptr,sizeof(_nativeScan.channels))
+#elif defined(ATH10K_VENTURA)
+            // airportd gives a scan request ~20 s; the 500 ms diagnostic dwell over this
+            // 38-channel plan overruns that, so dwell one beacon interval (110 ms).
+            // Argument order is (dwell, requested-mask): the previous form passed 110 as
+            // the *mask*, which silently limited every scan to five 2.4 GHz channels.
+            Ath10k::kWMIScanAirportdDwellMs,
+            ~UInt64(0)
 #else
             Ath10k::kWMIScanDwellMs
 #endif
-#ifdef ATH10K_VENTURA
-            // airportd gives a scan request ~20 s. The boot-time diagnostic sweep
-            // uses 500 ms per channel, which over this 38-channel plan is longer
-            // than that budget and was measured to end in its -3905 timeout, so
-            // the Ventura path dwells for 110 ms (just over one beacon interval).
-            ,Ath10k::kWMIScanAirportdDwellMs
-#endif
+            ,Ath10k::scanBandOnly()
             )) return state.status;
         const UInt32 frameBytes=8+Ath10k::htcReadLE16(static_cast<const UInt8 *>(_wmiTxBuffer.virtualAddress())+2);
         state.txSlot=snap.srcWriteIndex;state.txNext=Ath10k::ceRingNext(state.txSlot,entries);

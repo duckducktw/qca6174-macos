@@ -370,6 +370,7 @@ struct WMIScanState {
     bool creditReturned=false, started=false, terminal=false, failed=false, completed=false;
     UInt32 txSlot=0, txNext=0, eventCount=0, lastType=0, reason=0, frequency=0;
     UInt32 mgmtCount=0, mgmtBytes=0; UInt64 visitedMask=0;
+    UInt32 evTrace[40]{};UInt32 evTraceN=0; // type<<16 | freq, in arrival order
     UInt32 channelInfoCount=0, channelInfoErrors=0; UInt64 channelInfoMask=0;
     WMIChannelSample channels[kWMIScanChannelCount]{};
     WMIChannelSample firstChannels[kWMIScanChannelCount]{};
@@ -386,7 +387,9 @@ inline bool buildWMIStopScan(UInt8 *f,UInt32 capacity,UInt8 endpoint,UInt32 id,U
     // wmi_stop_scan_cmd order is requestor, scan_id, req_type, vdev_id.
     return true;
 }
-inline bool buildWMIScan(UInt8 *f, UInt32 capacity, UInt8 endpoint,UInt32 id=kWMIScanId,bool connected=false,const RegulatoryPolicy *policy=nullptr,UInt32 passiveDwellMs=kWMIScanDwellMs,UInt64 requested=~UInt64(0)) {
+inline bool buildWMIScan(UInt8 *f, UInt32 capacity, UInt8 endpoint,UInt32 id=kWMIScanId,bool connected=false,const RegulatoryPolicy *policy=nullptr,UInt32 passiveDwellMs=kWMIScanDwellMs,UInt64 requested=~UInt64(0),UInt32 bandOnly=0) {
+    // requested is a 64-bit slot mask; slots 0..12 are the 2.4 GHz channels. bandOnly: 5/2 = diagnostic.
+    if(bandOnly==5)requested&=~((UInt64(1)<<13)-1); else if(bandOnly==2)requested&=((UInt64(1)<<13)-1);
     const UInt32 count=regulatoryScanCount(policy,requested),frameBytes=140+4*count;
     if (!f || !count || capacity<frameBytes || !endpoint || endpoint==255 || passiveDwellMs<1 || passiveDwellMs>kWMIScanDwellMs) return false;
     htcZero(f,frameBytes);
@@ -649,7 +652,7 @@ inline const char *parseWMIInitResponse(const UInt8 *f, UInt32 bytes, UInt8 endp
         }
         if (scanEvent) {
             if (!scanFixed) return "scan-event-missing";
-            if(!scanStale){++scanNext.eventCount;scanNext.lastType=scanType;scanNext.reason=scanReason;scanNext.frequency=scanFreq;
+            if(!scanStale){if(scanNext.evTraceN<40)scanNext.evTrace[scanNext.evTraceN++]=(scanType<<16)|(scanFreq&0xffff);++scanNext.eventCount;scanNext.lastType=scanType;scanNext.reason=scanReason;scanNext.frequency=scanFreq;
             // reason is a completion status, not a validity check for STARTED
             // or channel notifications (the captured STARTED has reason=7).
             // Preserve the raw value; any nonzero completion remains a failure.
