@@ -105,7 +105,10 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 
 ---
 
-## 3.5 airportd 原生關聯（v317，boot-arg `ath10knative=1 ath10knoauto=1`）
+## 3.5 airportd 原生關聯（v318 起為預設；`ath10knative=0` / `ath10knoauto=0` 可還原舊行為）
+
+- v318：不需任何 boot-arg。watchdog 只在開機後 90 s 內 airportd 沒送 ASSOCIATE 才接手（`ath10knoauto=1` 永不接手）。
+- v318 重測：開機後 `AssocWho=airportd`、connected-wpa2、ping 4/4；`Apple80211GetVirtualIfListCopy` 仍 `ifCount[0]`（原生 join 沒改變這道牆）。
 
 - airportd 的 `ASSOCIATE` 帶 `keylen=32 cipher=6(PMK) rsnlen=22`；驅動直接用該 PMK 做 4-way（`Ath10kAssocKeyKind=airportd-pmk`）。
 - 實測：`Ath10kAssocWho=pid=216 name=airportd`、`Ath10kAssocKick=airportd-native`、`connected-wpa2`、ping 4/4，兩次讀值間隔 ≥30 s。
