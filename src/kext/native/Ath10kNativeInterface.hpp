@@ -26,11 +26,19 @@ public:
     bool prepareRegistrationInfo(const IOSkywalkEthernetInterface::RegistrationInfo &);
     void detachRegistrationLoan();
     void stop(IOService *) override;
+    void stopBase(IOService *);
+    static IOReturn stopBaseAction(OSObject *,void *,void *,void *,void *);
+    static IOReturn stopBaseDone(OSObject *,void *,void *,void *,void *);
+    static void stopBaseThread(thread_call_param_t,thread_call_param_t);
     void free() override;
     IOReturn deregisterLogicalLink() override;
     IOWorkLoop *getWorkLoop() const override;
     IOReturn perform(AthNativeOp,void *);
+#ifdef ATH10K_TAHOE
+    IOReturn setMacAddress(mloAddrArray &) override; // leads with the primary MAC
+#else
     IOReturn setMacAddress(ether_addr &) override;
+#endif
     IOReturn getCHANNEL(apple80211_channel_data* data) override { return perform(AthNativeOp::getCHANNEL,data); }
     IOReturn getPOWERSAVE(apple80211_powersave_data* data) override { return perform(AthNativeOp::getPOWERSAVE,data); }
     IOReturn getTXPOWER(apple80211_txpower_data* data) override { return perform(AthNativeOp::getTXPOWER,data); }
@@ -93,7 +101,23 @@ public:
     IOReturn getWCL_CHANNELS_INFO(apple80211ChannelInfo* data) override { return perform(AthNativeOp::getWCL_CHANNELS_INFO,data); }
     IOReturn getRSN_XE(apple80211_rsn_xe_data* data) override { return kIOReturnUnsupported; }
     IOReturn getSIB_COEX_STATUS(apple80211_sib_coex_status* data) override { return kIOReturnUnsupported; }
+#ifndef ATH10K_TAHOE
     IOReturn getWIFI_BT_5G_POLICY(apple80211_wifi_bt_5g_policy_t* data) override { return kIOReturnUnsupported; }
+#else
+    IOReturn getSMARTCCA_OPMODE(apple80211_smartcca_opmode* data) override { return kIOReturnUnsupported; }
+    IOReturn getLQM_STATISTICS(apple80211_lqm_statistics* data) override { return kIOReturnUnsupported; }
+    IOReturn getHE_CAPABILITY(apple80211_he_capability* data) override { return kIOReturnUnsupported; }
+    IOReturn getDEVICE_ORIENTATION(apple80211_device_orientation* data) override { return kIOReturnUnsupported; }
+    IOReturn getACCESSORY_STATE(apple80211_device_accessory_info* data) override { return kIOReturnUnsupported; }
+    IOReturn getP2P_DEVICE_CAPABILITY(apple80211_p2p_device_capability* data) override { return kIOReturnUnsupported; }
+    IOReturn getPOWERTABLE_VERSION(apple80211_powertable_version_data* data) override { return kIOReturnUnsupported; }
+    IOReturn setBTCOEX_EXT_PROFILE(apple80211_btcoex_ext_profile* data) override { return kIOReturnUnsupported; }
+    IOReturn setDEVICE_ORIENTATION(apple80211_device_orientation* data) override { return kIOReturnUnsupported; }
+    IOReturn setACCESSORY_STATE(apple80211_device_accessory_info* data) override { return kIOReturnUnsupported; }
+    IOReturn setOS_ELIGIBILITY(apple80211_os_eligibility* data) override { return kIOReturnUnsupported; }
+    IOReturn setTX_MODE_CONFIG(apple80211_tx_mode_config* data) override { return kIOReturnUnsupported; }
+    IOReturn setMITIGATE_INTERFERENCE(apple80211_mitigate_interference* data) override { return kIOReturnUnsupported; }
+#endif
     IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info* data) override { return perform(AthNativeOp::getWCL_EXTENDED_BSS_INFO,data); }
     IOReturn getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats* data) override { return kIOReturnUnsupported; }
     IOReturn getWCL_BGSCAN_CACHE_RESULT(apple80211_bgscan_cached_network_data_list* data) override { return kIOReturnUnsupported; }
@@ -146,7 +170,9 @@ public:
     IOReturn setREALTIME_QOS_MSCS(apple80211_state_data* data) override { return kIOReturnUnsupported; }
     IOReturn setSENSING_ENABLE(apple80211_sensing_enable_t* data) override { return kIOReturnUnsupported; }
     IOReturn setSENSING_DISABLE(apple80211_sensing_disable_t* data) override { return kIOReturnUnsupported; }
+#ifndef ATH10K_TAHOE
     IOReturn set6G_MODE(apple80211_6G_mode* data) override { return kIOReturnUnsupported; }
+#endif
     IOReturn setWCL_LEAVE_NETWORK(apple80211_leave_network* data) override { return perform(AthNativeOp::setWCL_LEAVE_NETWORK,data); }
     IOReturn setWCL_REASSOC(apple80211_reassoc* data) override { return kIOReturnUnsupported; }
     IOReturn setWCL_SET_ROAM_LOCK(apple80211_set_roam_lock* data) override { return kIOReturnUnsupported; }
@@ -156,7 +182,12 @@ public:
     IOReturn setWCL_SCAN_ABORT(void* data) override { return perform(AthNativeOp::setWCL_SCAN_ABORT,data); }
     IOReturn setWCL_REAL_TIME_MODE(apple80211_wcl_real_time_mode* data) override { return kIOReturnUnsupported; }
     IOReturn setWCL_ARP_MODE(apple80211_wcl_arp_mode* data) override { return kIOReturnUnsupported; }
-    IOReturn setWCL_JOIN_ABORT(void* data) override { return perform(AthNativeOp::setWCL_JOIN_ABORT,data); }
+#ifdef ATH10K_TAHOE
+    IOReturn setWCL_JOIN_ABORT(apple80211_wcl_abort_join* data) override
+#else
+    IOReturn setWCL_JOIN_ABORT(void* data) override
+#endif
+        { return perform(AthNativeOp::setWCL_JOIN_ABORT,data); }
     IOReturn setWCL_TRIGGER_CC(triggerCC* data) override { return kIOReturnUnsupported; }
     IOReturn setWCL_SCAN_REQ(apple80211ScanRequest* data) override { return perform(AthNativeOp::setWCL_SCAN_REQ,data); }
     IOReturn setWCL_ASSOCIATE(apple80211AssocCandidates* data) override { return perform(AthNativeOp::setWCL_ASSOCIATE,data); }
@@ -166,7 +197,9 @@ public:
     IOReturn setVOICE_IND_STATE(apple80211_voice_ind_state* data) override { return kIOReturnUnsupported; }
     IOReturn setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state* data) override { return perform(AthNativeOp::setWCL_LINK_STATE_UPDATE,data); }
     IOReturn setRSN_XE(apple80211_rsn_xe_data* data) override { return kIOReturnUnsupported; }
+#ifndef ATH10K_TAHOE
     IOReturn setWIFI_BT_5G_POLICY(apple80211_wifi_bt_5g_policy_t* data) override { return kIOReturnUnsupported; }
+#endif
     IOReturn setWCL_ULOFDMA_STATE(apple80211_wcl_ulofdma_state* data) override { return kIOReturnUnsupported; }
     IOReturn setWCL_ACTION_FRAME(apple80211_wcl_action_frame* data) override { return kIOReturnUnsupported; }
     IOReturn setGAS_ABORT(void* data) override { return kIOReturnUnsupported; }
@@ -196,7 +229,7 @@ public:
     IOReturn setCONGESTION_CTRL_IND(apple80211_congestion_control_indication* data) override { return kIOReturnUnsupported; }
     IOReturn setSTAND_ALONE_MODE_STATE(apple80211_standalone_state* data) override { return kIOReturnUnsupported; }
     IOReturn setIPV6_PARAMS(apple80211_ipv6_params* data) override { return kIOReturnUnsupported; }
-    IOReturn setINFRA_ENUMERATED(apple80211_infra_enumerated* data) override { return kIOReturnUnsupported; }
+    IOReturn setINFRA_ENUMERATED(apple80211_infra_enumerated* data) override { return perform(AthNativeOp::InfraEnumerated,data); }
     IOReturn setLMTPC_CONFIG(apple80211_lmtpc_config* data) override { return kIOReturnUnsupported; }
     IOReturn setTRAFFIC_ENG_PARAMS(apple80211_traffic_eng_params* data) override { return kIOReturnUnsupported; }
     IOReturn setLE_SCAN_PARAM(apple80211_le_scan_params* data) override { return kIOReturnUnsupported; }

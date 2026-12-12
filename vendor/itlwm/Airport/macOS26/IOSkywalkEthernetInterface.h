@@ -59,6 +59,8 @@ public:
     virtual void _RESERVEDIOSkywalkEthernetInterface8();
     virtual void _RESERVEDIOSkywalkEthernetInterface9();
     virtual void _RESERVEDIOSkywalkEthernetInterface10();
+    // Nonvirtual stock factory; verified in the installed Tahoe IOSkywalkFamily.
+    IOReturn copyRegistrationInfo(const RegistrationInfo *);
     bool initRegistrationInfo(RegistrationInfo *, unsigned int, unsigned long);
     bool registerEthernetInterface(const RegistrationInfo *, IOSkywalkPacketQueue **, unsigned int, IOSkywalkPacketBufferPool *, IOSkywalkPacketBufferPool *, unsigned int);
     struct ExpansionData { RegistrationInfo *fRegistrationInfo; ifnet_t fBSDInterface; };

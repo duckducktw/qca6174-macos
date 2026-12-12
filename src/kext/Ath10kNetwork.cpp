@@ -70,6 +70,12 @@ IOOutputQueue *Ath10kPCIDevice::createOutputQueue()
 }
 IOReturn Ath10kPCIDevice::getHardwareAddress(IOEthernetAddress *address)
 {
+#ifdef ATH10K_NATIVE
+    // The published address stays valid while wake recovery rebuilds firmware state.
+    if(address && _nativeMACValid){
+        bcopy(_nativeMACCurrent,address->bytes,6);return kIOReturnSuccess;
+    }
+#endif
     if(!address || !_wmiInit.ready){
         // IONetworkController::attachInterface() runs prepare() -> publishProperties()
         // -> getHardwareAddress() before the radio is up (super::start() is the very
@@ -119,15 +125,22 @@ IOReturn Ath10kPCIDevice::multicastAction(OSObject *owner,void *mode,void *list,
     return self->_connection.multicast.configure(static_cast<const UInt8 *>(list),*static_cast<UInt32 *>(count))?kIOReturnSuccess:kIOReturnBadArgument;
 }
 IOReturn Ath10kPCIDevice::setMulticastMode(bool enabled) {
-    return _wmiWorkLoop?_wmiWorkLoop->runAction(multicastAction,this,&enabled,nullptr,nullptr):kIOReturnNotReady;
+    auto *loop=getWorkLoop();return loop?loop->runAction(multicastAction,this,&enabled,nullptr,nullptr):kIOReturnNotReady;
 }
 IOReturn Ath10kPCIDevice::setMulticastList(IOEthernetAddress *list,UInt32 count) {
     if(count>4096 || (count && !list))return kIOReturnBadArgument;
     static_assert(sizeof(IOEthernetAddress)==6,"Ethernet multicast ABI");
-    return _wmiWorkLoop?_wmiWorkLoop->runAction(multicastAction,this,nullptr,list,&count):kIOReturnNotReady;
+    auto *loop=getWorkLoop();return loop?loop->runAction(multicastAction,this,nullptr,list,&count):kIOReturnNotReady;
 }
 IOReturn Ath10kPCIDevice::enable(IONetworkInterface *)
 {
+#ifdef ATH10K_NATIVE
+    // The family may enable the interface before wake recovery has finished.
+    // Record the intent; the link only comes up after a new association.
+    if(_resuming || (!_wmiLive.active && _power.needsRestart && _networkInterface)){
+        _networkEnabled=true;return kIOReturnSuccess;
+    }
+#endif
     if(!_wmiLive.active)return kIOReturnNotReady;
     _networkEnabled=true;
     if(_connection.stage==Ath10k::LinkStage::Connected && (!_connection.secure || _connection.portAuthorized))networkLink(true);
@@ -182,6 +195,8 @@ bool Ath10kPCIDevice::prepareNetwork()
     for(auto &b:_dataBuffers)
         if(!b.payload.allocate(2048,128,_dmaMapper,Ath10kDMABuffer::Role::Payload) ||
            !b.command.allocate(256,128,_dmaMapper) || !b.fragments.allocate(16,16,_dmaMapper))return false;
+    // Wake recovery keeps the published medium and interface.
+    if(_resuming)return _networkInterface!=nullptr;
     auto *dict=OSDictionary::withCapacity(1);
     auto *medium=IONetworkMedium::medium(kIOMediumEthernetAuto,0);
     if(!dict || !medium){if(dict)dict->release();if(medium)medium->release();return false;}
