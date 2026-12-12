@@ -152,6 +152,8 @@ private:
     // airportd aborts the user's join with error 37 "Already associated, and
     // network transition not permitted" (measured in its WiFiManager log).
     UInt64 _venturaAutoJoinSuppressUntilMs = 0;
+    UInt64 _venturaAirportdAssocMs = 0;   // last airportd ASSOCIATE (0 = never)
+    UInt64 _venturaStartMs = 0;
     void venturaPendingJoinService(UInt64 nowMs);
     void venturaDisassociate(bool deauth);
     IOReturn venturaScanResult(apple80211_scan_result *result);

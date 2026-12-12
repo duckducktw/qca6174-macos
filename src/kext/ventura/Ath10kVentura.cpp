@@ -865,6 +865,8 @@ static bool venturaRsnOffersSae(const UInt8 *rsn, UInt32 length)
 
 void Ath10kPCIDevice::venturaScheduleAutoJoin()
 {
+    if (_venturaStartMs == 0)
+        _venturaStartMs = ath10kNowMs();
     if (_venturaAutoJoinCall == nullptr) {
         _venturaAutoJoinCall = thread_call_allocate_with_options(
             venturaAutoJoinCall, this, THREAD_CALL_PRIORITY_KERNEL, 0);   // repeatable: ONCE burned the call on the first waiting-wmi re-arm
@@ -951,18 +953,19 @@ void Ath10kPCIDevice::runVenturaAutoJoin()
         return;
     }
 
-    // ath10knoauto=1 keeps the driver's own join out of airportd's way. Measured:
-    // with the driver auto-joining, airportd refuses the user's click with
-    // error 37 "Already associated, and network transition not permitted"
-    // (WIFI log: AUTO-JOIN: Auto-join aborted ... error=(37 ...)), which the API
-    // reports as -3903. The watchdog stays alive so the link still comes back if
-    // nothing else joins.
+    // airportd owns the join. The watchdog only steps in as a fallback when airportd
+    // has not sent an ASSOCIATE within the grace window (ath10knoauto=1 never joins,
+    // ath10knoauto=0 restores the old join-immediately behaviour).
     {
-        char knob[8];
-        bzero(knob, sizeof(knob));
-        if (PE_parse_boot_argn("ath10knoauto", knob, sizeof(knob) - 1) &&
-            knob[0] != '0') {
-            probe->setProperty("Ath10kAutoJoinPhase", "disabled-by-bootarg");
+        UInt32 knob = 2;
+        if (!PE_parse_boot_argn("ath10knoauto", &knob, sizeof(knob)))
+            knob = 2;
+        const UInt64 now = ath10kNowMs();
+        const bool airportdActive = _venturaAirportdAssocMs != 0 &&
+                                    (now - _venturaAirportdAssocMs) < 120000;
+        const bool graceLeft = (now - _venturaStartMs) < 90000;
+        if (knob == 1 || (knob == 2 && (airportdActive || graceLeft))) {
+            probe->setProperty("Ath10kAutoJoinPhase", "airportd-owns-join");
             if (_venturaPowerOn) {
                 uint64_t deadline = 0;
                 clock_interval_to_deadline(10, kSecondScale, &deadline);
@@ -2723,8 +2726,12 @@ SInt32 Ath10kPCIDevice::venturaDispatchRequest(unsigned int requestType, int req
         // "pairwise key handshake completed") but data TX then stalls (v314), so the
         // default stays on the watchdog join until that is fixed.
         // An 8-byte buffer is parsed by xnu as a number, not a string.
-        UInt32 nat = 0;
-        const bool nativeOn = PE_parse_boot_argn("ath10knative", &nat, sizeof(nat)) && nat == 1;
+        // Native join is the default; ath10knative=0 restores the watchdog-only join.
+        UInt32 nat = 1;
+        if (!PE_parse_boot_argn("ath10knative", &nat, sizeof(nat)))
+            nat = 1;
+        const bool nativeOn = (nat != 0);
+        _venturaAirportdAssocMs = ath10kNowMs();
         if (nativeOn && req != nullptr && req->ad_key.key_len == 32 &&
             req->ad_key.key_cipher_type == APPLE80211_CIPHER_PMK) {
             if (IOService *probe = getProvider())
