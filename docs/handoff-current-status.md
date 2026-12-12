@@ -105,6 +105,16 @@ VM 跑在 Acer `100.64.0.152`（QEMU/KVM + VFIO passthrough），guest 是 macOS
 
 ---
 
+## 3.5 airportd 原生關聯（v317，boot-arg `ath10knative=1 ath10knoauto=1`）
+
+- airportd 的 `ASSOCIATE` 帶 `keylen=32 cipher=6(PMK) rsnlen=22`；驅動直接用該 PMK 做 4-way（`Ath10kAssocKeyKind=airportd-pmk`）。
+- 實測：`Ath10kAssocWho=pid=216 name=airportd`、`Ath10kAssocKick=airportd-native`、`connected-wpa2`、ping 4/4，兩次讀值間隔 ≥30 s。
+- v314 的「握手後資料送不出去」是測試 AP 的 192.168.77.1 位址掉了（NM 重啟後換成家用網段、dnsmasq `no address range`），**不是驅動問題**；
+  該結論作廢（superseded）。重啟 `qca-test-ap` 後要確認 `ip -4 addr show wlp9s0` 有 192.168.77.1/24。
+- `PE_parse_boot_argn` 的緩衝若 ≤8 bytes 會被當數字解析：字串比較失敗（v315/v316 的 `nat[0]=='1'` 就是這樣沒生效），要用 UInt32。
+- 需要 `ath10knoauto=1` 讓 watchdog 不搶先連線（否則開機時 watchdog 先 join，`AssocWho=kernel_task`）。
+- 未解：`networksetup -setairportnetwork` 回 `-3900`（CLI 端，連線之後仍會成功）；`Transmit Rate` 仍 0。
+
 ## 4. 還沒解決的（下一個 session 的主線）
 
 ### 4.1 airportd 自己那條 4-way 關聯（本輪已量到牆在哪，不是猜的）

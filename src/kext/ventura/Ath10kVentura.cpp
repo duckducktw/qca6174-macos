@@ -2708,12 +2708,23 @@ SInt32 Ath10kPCIDevice::venturaDispatchRequest(unsigned int requestType, int req
         // joins never race. Only a request that carries no key at all (an open-shaped
         // click) falls back to the watchdog's stored-credential join.
         const apple80211_assoc_data *req = static_cast<const apple80211_assoc_data *>(data);
+        if (req != nullptr) {
+            if (IOService *probe = getProvider()) {
+                char raw[128];
+                snprintf(raw, sizeof(raw), "len=%u upper=%04x lower=%04x keylen=%u cipher=%u rsnlen=%u flags=%x",
+                         static_cast<unsigned>(req->ad_ssid_len), static_cast<unsigned>(req->ad_auth_upper),
+                         static_cast<unsigned>(req->ad_auth_lower), static_cast<unsigned>(req->ad_key.key_len),
+                         static_cast<unsigned>(req->ad_key.key_cipher_type),
+                         static_cast<unsigned>(req->ad_rsn_ie_len), static_cast<unsigned>(req->ad_flags));
+                probe->setProperty("Ath10kAssocIocRaw", raw);
+            }
+        }
         // Opt-in (boot-arg ath10knative=1): the 4-way completes on this path (hostapd
         // "pairwise key handshake completed") but data TX then stalls (v314), so the
         // default stays on the watchdog join until that is fixed.
-        char nat[8];
-        bzero(nat, sizeof(nat));
-        const bool nativeOn = PE_parse_boot_argn("ath10knative", nat, sizeof(nat) - 1) && nat[0] == '1';
+        // An 8-byte buffer is parsed by xnu as a number, not a string.
+        UInt32 nat = 0;
+        const bool nativeOn = PE_parse_boot_argn("ath10knative", &nat, sizeof(nat)) && nat == 1;
         if (nativeOn && req != nullptr && req->ad_key.key_len == 32 &&
             req->ad_key.key_cipher_type == APPLE80211_CIPHER_PMK) {
             if (IOService *probe = getProvider())
